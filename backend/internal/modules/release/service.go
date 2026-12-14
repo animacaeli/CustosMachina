@@ -4,16 +4,18 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	k3smod "github.com/custos-machina/backend/internal/modules/k3s"
 	"strings"
 	"time"
 
 	"gorm.io/gorm"
 
 	"github.com/custos-machina/backend/internal/modules/ci"
+	k3smod "github.com/custos-machina/backend/internal/modules/k3s"
 	"github.com/custos-machina/backend/internal/modules/notify"
 	"github.com/custos-machina/backend/internal/modules/projects"
 	"github.com/custos-machina/backend/internal/pkg/crypto"
+	"github.com/custos-machina/backend/internal/pkg/jobs"
+	"github.com/custos-machina/backend/internal/pkg/logger"
 	"github.com/custos-machina/backend/internal/pkg/projlock"
 	"github.com/custos-machina/backend/internal/pkg/strx"
 )
@@ -224,6 +226,8 @@ type ReleaseTarget struct {
 }
 
 type ReleaseInput struct {
+	// Compose 灰度显式选择后台执行。未传时仍同步返回终态。
+	Async          bool           `json:"async,omitempty"`
 	ExpectedTarget *ReleaseTarget `json:"expectedTarget,omitempty"`
 	ProjectID      uint           `json:"projectId" binding:"required"`
 	EnvType        string         `json:"envType" binding:"required,oneof=prod canary test"`
@@ -306,6 +310,40 @@ func (s *Service) Execute(ctx context.Context, in ReleaseInput, operator string,
 		return s.startBlueGreen(ctx, p, target, in, operator, yamlContent, reg, rollbackOf...)
 	}
 
+	rel := Release{
+		ProjectID: in.ProjectID, EnvType: in.EnvType, Tag: in.Tag,
+		ServerID: target.ServerID, Runtime: "compose",
+		ReleaseBy: operator, Status: ReleaseRunning,
+		RollbackOf: rollbackOfRef(rollbackOf),
+	}
+	if in.EnvType != "canary" || !in.Async {
+		return s.executeCompose(ctx, p, target, in, &rel, yamlContent, reg)
+	}
+
+	// 先持久化受理编号，排队、私库登录和健康检查都由后台任务负责。
+	rel.Output = "灰度发布已受理，等待部署和健康检查"
+	if err := s.db.WithContext(ctx).Create(&rel).Error; err != nil {
+		return nil, err
+	}
+	work := rel
+	jobs.GoSafe("release:canary", func() {
+		ctx := context.WithoutCancel(ctx)
+		if _, err := s.executeCompose(ctx, p, target, in, &work, yamlContent, reg); err != nil {
+			// 排队后校验、登录或收尾失败也要退出 running，不能覆盖已提交的终态。
+			result := s.db.WithContext(ctx).Model(&Release{}).
+				Where("id = ? AND status = ?", work.ID, ReleaseRunning).
+				Updates(map[string]any{"status": ReleaseFailed, "output": "发布未完成，请核对实际入口：" + err.Error()})
+			if result.Error != nil {
+				logger.Errorf("[release] 灰度发布 %d 记录更新失败: %v", work.ID, result.Error)
+			}
+		}
+	})
+	return &rel, nil
+}
+
+// executeCompose 为同步和异步灰度共用同一段项目锁、目标复核与清理逻辑。
+func (s *Service) executeCompose(ctx context.Context, p *projectRow, target *EnvTargetRow, in ReleaseInput,
+	rel *Release, yamlContent string, reg *registryCred) (*Release, error) {
 	if in.EnvType == "canary" {
 		unlock := projlock.Lock(in.ProjectID)
 		defer unlock()
@@ -323,19 +361,16 @@ func (s *Service) Execute(ctx context.Context, in ReleaseInput, operator string,
 		defer s.res.RegistryLogout(ctx, target.ServerID, reg.Address)
 	}
 
-	rel := Release{
-		ProjectID: in.ProjectID, EnvType: in.EnvType, Tag: in.Tag,
-		ServerID: target.ServerID, Runtime: "compose",
-		ReleaseBy: operator, Status: ReleaseRunning,
-		RollbackOf: rollbackOfRef(rollbackOf),
-	}
 	startedAt := time.Now()
-	if err := s.db.WithContext(ctx).Create(&rel).Error; err != nil {
-		return nil, err
+	if rel.ID == 0 {
+		if err := s.db.WithContext(ctx).Create(rel).Error; err != nil {
+			return nil, err
+		}
 	}
 	image := reg.imageFor(p.Name, in.Tag)
+	var err error
 	if in.EnvType == "canary" {
-		rel.Output, err = s.deployCanary(ctx, p, &rel, yamlContent, image)
+		rel.Output, err = s.deployCanary(ctx, p, rel, yamlContent, image)
 	} else {
 		name := fmt.Sprintf("%s-%s", strx.NormalizeName(p.Name), in.EnvType)
 		rel.Output, _, _, err = s.res.DeployComposeToImageEnv(ctx, target.ServerID, name, yamlContent, image, "prod")
@@ -348,11 +383,30 @@ func (s *Service) Execute(ctx context.Context, in ReleaseInput, operator string,
 		rel.Output = truncate(rel.Output, 6000) + "\n" + err.Error()
 	}
 	rel.Output = truncate(rel.Output, 8000)
-	if err := s.db.WithContext(ctx).Save(&rel).Error; err != nil {
+	if err := s.db.WithContext(ctx).Save(rel).Error; err != nil {
 		return nil, err
 	}
-	s.notifyRelease(ctx, p, &rel)
-	return &rel, nil
+	s.notifyRelease(ctx, p, rel)
+	return rel, nil
+}
+
+// FinishInterrupted 只在单实例启动且尚未接收请求时执行。重启后没有执行者，
+// 终止页面轮询，保留原日志、活跃域和待核对记录，不重放任何远端操作。
+func FinishInterrupted(db *gorm.DB) error {
+	var rows []Release
+	if err := db.Select("id", "output").
+		Where("runtime = ? AND env_type IN ? AND status = ?", "compose", []string{"prod", "canary"}, ReleaseRunning).
+		Find(&rows).Error; err != nil {
+		return err
+	}
+	for _, row := range rows {
+		msg := row.Output + "\n平台重启，发布流程中断。请核对实际入口后再操作。"
+		if err := db.Model(&Release{}).Where("id = ? AND status = ?", row.ID, ReleaseRunning).
+			Updates(map[string]any{"status": ReleaseFailed, "output": msg}).Error; err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // fetchCompose 按标签从 git 托管 raw 接口取部署描述文件（gitea/gitee 按 provider 路由）。

@@ -143,3 +143,78 @@ test('切换项目后不沿用标签，同标签必须重选，确认展示目�
   await expect(dialog).toHaveCount(0);
   expect(posts).toEqual([]);
 });
+
+test('Compose 灰度按受理编号轮询，健康检查失败不重复提交', async ({ page }) => {
+  const project = { id: 71, name: 'canary-async', repoPath: 'org/canary' };
+  const target = {
+    envType: 'canary',
+    projectId: project.id,
+    runtime: 'compose',
+    serverId: 8,
+  };
+  const tag = 'canary-v1';
+  const success = (data: unknown) => ({ json: { code: 0, data } });
+  const submissions: unknown[] = [];
+  const receipt = {
+    ...target,
+    id: 93,
+    output: '灰度发布已受理',
+    status: 'running',
+    tag,
+  };
+  let done = false;
+  await page.route('**/api/projects', (route) =>
+    route.fulfill(success([project])),
+  );
+  await page.route('**/api/projects/71', (route) =>
+    route.fulfill(success({ project, targets: [target] })),
+  );
+  await page.route('**/api/releases**', (route) => {
+    const req = route.request();
+    const { pathname } = new URL(req.url());
+    if (req.method() === 'POST') {
+      submissions.push(req.postDataJSON());
+      return route.fulfill(success(receipt));
+    }
+    if (pathname.endsWith('/passed-tags')) return route.fulfill(success([tag]));
+    const result = {
+      ...receipt,
+      output: '灰度健康检查失败，已清理候选域',
+      status: 'failed',
+    };
+    if (pathname.endsWith('/93')) {
+      done = true;
+      return route.fulfill(success(result));
+    }
+    const items = submissions.length > 0 ? [done ? result : receipt] : [];
+    return route.fulfill(success({ items, total: items.length }));
+  });
+
+  await page.goto('/envs/canary');
+  await page
+    .locator('tr', { hasText: project.name })
+    .getByRole('button', { name: '发 布' })
+    .click();
+  const drawer = page.locator('.ant-drawer-content:visible');
+  await expect(drawer.getByText(/Compose 主机 #8/)).toBeVisible();
+  await drawer.locator('.ant-select-selector').click();
+  await page
+    .locator('.ant-select-item-option-content:visible')
+    .filter({ hasText: tag })
+    .first()
+    .click();
+  await drawer.getByRole('button', { name: '发 布' }).click();
+  await page.getByRole('button', { name: '确认发布' }).click();
+  const log = page.getByRole('dialog', { name: /canary-v1 部署日志/ });
+  await expect(log).toContainText('灰度健康检查失败，已清理候选域', {
+    timeout: 10_000,
+  });
+  expect(submissions).toEqual([
+    expect.objectContaining({
+      async: true,
+      envType: 'canary',
+      projectId: 71,
+      tag,
+    }),
+  ]);
+});

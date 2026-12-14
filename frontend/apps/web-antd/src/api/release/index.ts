@@ -38,7 +38,7 @@ export async function getPassedTagsApi(projectId: number, env: string) {
   });
 }
 
-/** 单条发布记录（蓝绿异步执行进度轮询：running + output 阶段日志） */
+/** 单条发布记录，供蓝绿和灰度发布轮询。 */
 export async function getReleaseApi(id: number) {
   return requestClient.get<ReleaseItem>(`/releases/${id}`);
 }
@@ -63,7 +63,11 @@ export async function createReleaseApi(data: {
   projectId: number;
   tag: string;
 }) {
-  return requestClient.post<ReleaseItem>('/releases', data);
+  return requestClient.post<ReleaseItem>('/releases', {
+    ...data,
+    async:
+      data.envType === 'canary' && data.expectedTarget.runtime === 'compose',
+  });
 }
 
 /** compose 服务实例伸缩 */

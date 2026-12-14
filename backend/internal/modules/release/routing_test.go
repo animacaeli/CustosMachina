@@ -466,3 +466,115 @@ func TestRelease_FirstCanaryWithoutSplit_ProbesOnlyProduction(t *testing.T) {
 		}
 	}
 }
+
+func TestExecute_AsyncCanary_ReturnsBeforeLockAndRechecksTarget(t *testing.T) {
+	for _, changed := range []bool{false, true} {
+		name := "completes"
+		if changed {
+			name = "changed target"
+		}
+		t.Run(name, func(t *testing.T) {
+			// Arrange
+			svc, d := setupRouting(t)
+			state := BGState{ProjectID: 1, ActiveColor: ColorBlue, ActiveContainer: "demo-prod-blue-1"}
+			if err := svc.db.Create(&state).Error; err != nil {
+				t.Fatal(err)
+			}
+			unlock := projlock.Lock(1)
+			in := ReleaseInput{ProjectID: 1, EnvType: "canary", Tag: "canary-20261214-b", Async: true}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			var accepted *Release
+			var executeErr error
+			ready := make(chan struct{})
+
+			// Act
+			go func() {
+				accepted, executeErr = svc.Execute(ctx, in, "tester")
+				close(ready)
+			}()
+			select {
+			case <-ready:
+			case <-time.After(5 * time.Second):
+				unlock()
+				t.Fatal("request waited on the deployment lock")
+			}
+			cancel()
+			if executeErr != nil || accepted == nil || accepted.ID == 0 || accepted.Status != ReleaseRunning {
+				unlock()
+				t.Fatalf("invalid receipt: %+v, %v", accepted, executeErr)
+			}
+			if changed {
+				err := svc.db.Model(&projects.EnvTarget{}).Where("env_type = ?", "canary").Update("server_id", 2).Error
+				if err != nil {
+					unlock()
+					t.Fatal(err)
+				}
+			}
+			unlock()
+
+			// Assert
+			deadline := time.Now().Add(5 * time.Second)
+			for time.Now().Before(deadline) {
+				var got Release
+				if err := svc.db.First(&got, accepted.ID).Error; err != nil {
+					t.Fatal(err)
+				}
+				if got.Status == ReleaseRunning {
+					time.Sleep(10 * time.Millisecond)
+					continue
+				}
+				if accepted.Status != ReleaseRunning {
+					t.Fatal("background execution changed the response")
+				}
+				if changed {
+					if got.Status != ReleaseFailed || !strings.Contains(got.Output, "目标已变更") || len(d.deployed) != 0 {
+						t.Fatalf("expected refusal before deployment: %+v", got)
+					}
+				} else if got.Status != ReleaseSuccess || len(d.deployed) != 1 {
+					t.Fatalf("expected one successful deployment: %+v", got)
+				}
+				return
+			}
+			t.Fatal("asynchronous canary did not finish")
+		})
+	}
+}
+
+func TestFinishInterrupted_Restart_PreservesRouteEvidenceAndTerminalReleases(t *testing.T) {
+	// Arrange
+	svc, _ := setupRouting(t)
+	rows := []Release{
+		{ProjectID: 1, Runtime: "compose", EnvType: "canary", Status: ReleaseRunning, Output: "original"},
+		{ProjectID: 1, Runtime: "compose", EnvType: "prod", Status: ReleaseRunning},
+		{ProjectID: 1, Runtime: "compose", EnvType: "prod", Status: ReleaseSuccess},
+		{ProjectID: 1, Runtime: "k3s", EnvType: "canary", Status: ReleaseRunning},
+	}
+	if err := svc.db.Create(&rows).Error; err != nil {
+		t.Fatal(err)
+	}
+	pending := projlock.Pending{ProjectID: 1, ServerID: 1, ReleaseID: rows[0].ID, Operation: "canary"}
+	if err := svc.db.Create(&pending).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	// Act
+	for range 2 {
+		if err := FinishInterrupted(svc.db); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Assert
+	var got []Release
+	if err := svc.db.Order("id").Find(&got).Error; err != nil || len(got) != len(rows) {
+		t.Fatalf("read releases: %v, count=%d", err, len(got))
+	}
+	if got[0].Status != ReleaseFailed || got[1].Status != ReleaseFailed ||
+		!strings.Contains(got[0].Output, "original") || strings.Count(got[0].Output, "平台重启") != 1 {
+		t.Fatalf("lost interruption evidence: %+v", got)
+	}
+	if got[2].Status != ReleaseSuccess || got[3].Status != ReleaseRunning || projlock.Check(svc.db, 1) == nil {
+		t.Fatal("unrelated status or route protection changed")
+	}
+}

@@ -314,7 +314,7 @@ async function executeRelease() {
     if (disposed) return;
     emit('changed');
     if (rel.status === 'running') {
-      message.info('发布进行中（蓝绿），日志中查看实时进度');
+      message.info(`发布 #${rel.id} 已受理，可在部署日志中查看进度`);
       openLog(rel);
     } else if (rel.status === 'success') {
       message.success(`已发布 ${rel.tag}`);

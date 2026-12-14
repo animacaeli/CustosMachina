@@ -210,6 +210,10 @@ func ProvideDB(cfg *config.Config) (*gorm.DB, func(), error) {
 			_ = sqlDB.Close()
 		}
 	}
+	if err := release.FinishInterrupted(db); err != nil {
+		cleanup()
+		return nil, nil, err
+	}
 	return db, cleanup, nil
 }
 
