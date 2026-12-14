@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"sort"
 	"sync"
 
 	"gorm.io/gorm"
@@ -13,6 +12,7 @@ import (
 	"github.com/custos-machina/backend/internal/modules/projects"
 	"github.com/custos-machina/backend/internal/pkg/logger"
 	"github.com/custos-machina/backend/internal/pkg/projlock"
+	"github.com/custos-machina/backend/internal/pkg/routeprobe"
 	"github.com/custos-machina/backend/internal/pkg/strx"
 )
 
@@ -20,15 +20,13 @@ var ErrNotFound = errors.New("策略不存在")
 
 // SSHRunner 灰度承载层需要的最小 SSH 能力（resources.Service 提供实现）。
 type SSHRunner interface {
-	// DeployNginxConf 写灰度配置片段到目标机并 reload nginx：
-	// 自动探测宿主 nginx 或 nginx 容器（conf.d 挂载 / docker exec）。
-	DeployNginxConf(ctx context.Context, serverID uint, projName, content string) (string, error)
+	routeprobe.Remote
 }
 
 // ActiveColorGetter 蓝绿活跃色查询（release.Service 提供实现，单向下行依赖：
 // canary 不 import release）。返回 "" 表示项目未启用蓝绿（单域存量模式）。
 type ActiveColorGetter interface {
-	ActiveColor(ctx context.Context, projectID uint) string
+	CheckedActiveColor(ctx context.Context, projectID uint) (string, error)
 }
 
 type Service struct {
@@ -52,18 +50,17 @@ func NewService(db *gorm.DB, ssh SSHRunner, ntfy *notify.Service, proj projects.
 // 构造参数会成环——与 resources.AttachNotifier 同一处理方式。
 func (s *Service) SetColorGetter(g ActiveColorGetter) { s.colors = g }
 
-// FullConf 渲染项目整份 nginx conf（蓝绿切换与灰度发布共用的单写者入口，
-// release 模块经此获取整份配置后自行 DeployNginxConf）。
-// backendsOf 查状态表拿实际容器后端（两代命名统一：优先转正容器 > 活跃域记录；
-// 空=调用方渲染层按旧规则推断）。
-func (s *Service) backendsOf(ctx context.Context, projectID uint) backendsConf {
+// backendsOf 读取已经提交的两个入口。读取失败时禁止用猜测的容器重写路由。
+func (s *Service) backendsOf(ctx context.Context, projectID uint) (backendsConf, error) {
 	var out backendsConf
 	var bgRow struct {
 		ActiveContainer   string
 		PromotedContainer string
 	}
-	_ = s.db.WithContext(ctx).Table("blue_green_states").
-		Where("project_id = ?", projectID).Scan(&bgRow)
+	if err := s.db.WithContext(ctx).Table("blue_green_states").
+		Where("project_id = ?", projectID).Scan(&bgRow).Error; err != nil {
+		return out, err
+	}
 	if bgRow.PromotedContainer != "" {
 		out.prodBackend = bgRow.PromotedContainer + ":80"
 	} else if bgRow.ActiveContainer != "" {
@@ -71,24 +68,44 @@ func (s *Service) backendsOf(ctx context.Context, projectID uint) backendsConf {
 	}
 	var csRow struct{ Container string }
 	if err := s.db.WithContext(ctx).Table("canary_states").
-		Where("project_id = ?", projectID).Scan(&csRow).Error; err == nil && csRow.Container != "" {
+		Where("project_id = ?", projectID).Scan(&csRow).Error; err != nil {
+		return out, err
+	}
+	if csRow.Container != "" {
 		out.canaryBackend = csRow.Container + ":80"
 	}
-	return out
+	return out, nil
 }
 
 func (s *Service) FullConf(ctx context.Context, projectID uint, activeColor string) (string, error) {
-	var ps []Policy
-	if err := s.db.WithContext(ctx).
-		Where("project_id = ? AND enabled = ?", projectID, true).
-		Order("id").Find(&ps).Error; err != nil {
-		return "", err
+	cfg, err := s.CandidateConf(ctx, projectID, activeColor, "", "")
+	return cfg.Content, err
+}
+
+// CandidateConf 仅在本次渲染中替换候选容器，不把未健康的候选写成当前入口。
+func (s *Service) CandidateConf(ctx context.Context, projectID uint, activeColor, prod, canary string) (routeprobe.Config, error) {
+	current, err := published(s.db.WithContext(ctx), projectID)
+	if err != nil {
+		return routeprobe.Config{}, err
+	}
+	if current.Uncertain {
+		return routeprobe.Config{}, errors.New("旧版灰度策略无法还原，请先核对并显式发布策略")
 	}
 	projView, err := s.proj.ViewByID(ctx, projectID)
 	if err != nil {
-		return "", errors.New("项目不存在")
+		return routeprobe.Config{}, errors.New("项目不存在")
 	}
-	return renderNginx(strx.NormalizeName(projView.Name), ps, activeColor, s.backendsOf(ctx, projectID))
+	backends, err := s.backendsOf(ctx, projectID)
+	if err != nil {
+		return routeprobe.Config{}, err
+	}
+	if prod != "" {
+		backends.prodBackend = prod + ":80"
+	}
+	if canary != "" {
+		backends.canaryBackend = canary + ":80"
+	}
+	return renderConfig(strx.NormalizeName(projView.Name), current.Rules, activeColor, backends)
 }
 
 // ---- 策略 CRUD ----
@@ -107,26 +124,27 @@ func (s *Service) validate(ctx context.Context, projectID uint, in SavePolicyInp
 	if err != nil {
 		return errors.New("项目不存在")
 	}
-	proj := struct {
-		TrafficCap          int
-		NotifyCanaryGroupID *uint
-		Name                string
-	}{TrafficCap: projView.TrafficCap, NotifyCanaryGroupID: projView.NotifyCanaryGroupID, Name: projView.Name}
 	switch in.Type {
 	case TypeHeader:
 		if in.HeaderKey == "" || in.HeaderValue == "" {
 			return errors.New("请求头策略需填写 header 键与值")
 		}
+		if !validHeader(in.HeaderKey) {
+			return errors.New("请求头键只能包含字母、数字和连字符，不能使用 Host 或 X-Custos-Probe")
+		}
 		// 写入 nginx map 片段的值必须限定字符集（Go 转义 ≠ nginx 语法安全）
-		for _, ch := range in.HeaderKey + in.HeaderValue {
+		for _, ch := range in.HeaderValue {
 			if !((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') ||
 				ch == '-' || ch == '_' || ch == '.' || ch >= 0x80) { // 0x80+ 允许中文等 UTF-8 字节
-				return errors.New("请求头键/值只允许字母、数字、-_. 与中文")
+				return errors.New("请求头值只允许字母、数字、-_. 与中文")
 			}
 		}
 	default: // traffic
 		if in.TrafficPercent <= 0 {
 			return errors.New("流量策略需填写比例")
+		}
+		if in.Enabled != nil && !*in.Enabled {
+			break
 		}
 		// 总和 ≤ 项目上限（未启用策略与自身不计入）
 		var sum int64
@@ -138,8 +156,8 @@ func (s *Service) validate(ctx context.Context, projectID uint, in SavePolicyInp
 		if err := tx.Select("COALESCE(SUM(traffic_percent),0)").Scan(&sum).Error; err != nil {
 			return err
 		}
-		if int(sum)+in.TrafficPercent > proj.TrafficCap {
-			return fmt.Errorf("流量比例总和将达 %d%%，超过项目上限 %d%%", int(sum)+in.TrafficPercent, proj.TrafficCap)
+		if int(sum)+in.TrafficPercent > projView.TrafficCap {
+			return fmt.Errorf("流量比例总和将达 %d%%，超过项目上限 %d%%", int(sum)+in.TrafficPercent, projView.TrafficCap)
 		}
 	}
 	// 绑定标签须是本项目已通过 CI 的 canary 标签
@@ -211,18 +229,13 @@ func (s *Service) Delete(ctx context.Context, projectID, id uint) error {
 }
 
 // List 项目的策略列表（附当前发布版本号）。
-func (s *Service) List(ctx context.Context, projectID uint) ([]Policy, int, error) {
+func (s *Service) List(ctx context.Context, projectID uint) ([]Policy, Published, error) {
 	var ps []Policy
 	if err := s.db.WithContext(ctx).Where("project_id = ?", projectID).Order("id").Find(&ps).Error; err != nil {
-		return nil, 0, err
+		return nil, Published{}, err
 	}
-	current := 0
-	for _, p := range ps {
-		if p.PublishedVersion > current {
-			current = p.PublishedVersion
-		}
-	}
-	return ps, current, nil
+	current, err := published(s.db.WithContext(ctx), projectID)
+	return ps, current, err
 }
 
 // ---- 聚合发布 ----
@@ -235,13 +248,21 @@ func (s *Service) Publish(ctx context.Context, projectID uint, operator string) 
 	// 与蓝绿发布共项目锁：两者都整份重写 <proj>.conf，写入时序必须串行化
 	unlock := projlock.Lock(projectID)
 	defer unlock()
+	db := s.db.WithContext(ctx)
+	if err := projlock.Check(db, projectID); err != nil {
+		return 0, "", err
+	}
 	var ps []Policy
 	if err := s.db.WithContext(ctx).
 		Where("project_id = ? AND enabled = ?", projectID, true).
 		Order("id").Find(&ps).Error; err != nil {
 		return 0, "", err
 	}
-	if len(ps) == 0 {
+	previous, err := published(db, projectID)
+	if err != nil {
+		return 0, "", err
+	}
+	if len(ps) == 0 && previous.Version == 0 && !previous.Uncertain {
 		return 0, "", errors.New("没有启用的策略可发布")
 	}
 	// 部署模型只有一个 <proj>-canary 实例：所有策略必须绑定同一灰度标签
@@ -255,7 +276,7 @@ func (s *Service) Publish(ctx context.Context, projectID uint, operator string) 
 	if err != nil {
 		return 0, "", errors.New("项目不存在")
 	}
-	proj := struct{ Name string }{Name: projView.Name}
+	projectName := strx.NormalizeName(projView.Name)
 	var target struct{ ServerID uint }
 	if err := s.db.WithContext(ctx).
 		Table("project_env_targets").
@@ -265,35 +286,55 @@ func (s *Service) Publish(ctx context.Context, projectID uint, operator string) 
 		return 0, "", errors.New("项目未配置灰度环境的部署目标")
 	}
 
-	sort.Slice(ps, func(i, j int) bool { return ps[i].ID < ps[j].ID })
 	active := ""
 	if s.colors != nil {
-		active = s.colors.ActiveColor(ctx, projectID)
+		active, err = s.colors.CheckedActiveColor(ctx, projectID)
+		if err != nil {
+			return 0, "", err
+		}
 	}
-	conf, err := renderNginx(strx.NormalizeName(proj.Name), ps, active, s.backendsOf(ctx, projectID))
+	backends, err := s.backendsOf(ctx, projectID)
 	if err != nil {
 		return 0, "", err
 	}
-	out, err := s.ssh.DeployNginxConf(ctx, target.ServerID, strx.NormalizeName(proj.Name), conf)
+	conf, err := renderConfig(projectName, ps, active, backends)
 	if err != nil {
-		return 0, out, err
+		return 0, "", err
+	}
+	if conf.Percent > projView.TrafficCap {
+		return 0, "", fmt.Errorf("流量比例已超过当前项目上限 %d%%，请先调整策略", projView.TrafficCap)
+	}
+	activate, err := conf.Prepare(ctx, s.ssh, target.ServerID, projectName)
+	if err != nil {
+		return 0, "", err
+	}
+	newV := previous.Version + 1
+	change := projlock.Pending{ProjectID: projectID, ServerID: target.ServerID, Operation: "policy", Operator: operator,
+		Previous: fmt.Sprint(previous.Version), Candidate: fmt.Sprint(newV)}
+	if err := db.Create(&change).Error; err != nil {
+		return 0, "", err
+	}
+	out, err := activate(ctx)
+	if err != nil {
+		return 0, out, fmt.Errorf("策略切流结果待核对: %w", err)
 	}
 
-	// 版本推进（事务：全部退回 0 再标记新版本，避免中间态"无生效版本"）
-	var maxV int64
-	s.db.WithContext(ctx).Model(&Policy{}).
-		Where("project_id = ?", projectID).
-		Select("COALESCE(MAX(published_version),0)").Scan(&maxV)
-	newV := int(maxV) + 1
-	if err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	if err := change.Complete(db, func(tx *gorm.DB) error {
 		if err := tx.Model(&Policy{}).
 			Where("project_id = ?", projectID).
 			Update("published_version", 0).Error; err != nil {
 			return err
 		}
-		return tx.Model(&Policy{}).
-			Where("id IN ?", policyIDs(ps)).
-			Update("published_version", newV).Error
+		if len(ps) > 0 {
+			if err := tx.Model(&Policy{}).Where("id IN ?", policyIDs(ps)).
+				Update("published_version", newV).Error; err != nil {
+				return err
+			}
+		}
+		for i := range ps {
+			ps[i].PublishedVersion = newV
+		}
+		return tx.Save(&Published{ProjectID: projectID, Version: newV, Rules: ps}).Error
 	}); err != nil {
 		return 0, "", err
 	}

@@ -25,7 +25,7 @@ const envs: Array<{ key: 'canary' | 'prod' | 'test'; label: string }> = [
 const statusText: Record<string, string> = {
   failed: '失败',
   running: '进行中',
-  success: '正常',
+  success: '成功',
   timeout: '超时',
 };
 
@@ -92,6 +92,7 @@ onMounted(load);
             </a-tag>
           </template>
           <div v-if="stat(env.key)">
+            <span class="text-muted-foreground mr-2 text-xs">最近尝试</span>
             <a-badge
               :status="
                 stat(env.key)?.lastStatus === 'success'
@@ -112,6 +113,19 @@ onMounted(load);
             </div>
           </div>
           <div v-else class="text-muted-foreground text-xs">未发布</div>
+          <div
+            v-if="project?.routePending && env.key !== 'test'"
+            class="text-xs text-amber-600"
+          >
+            路由待核对
+          </div>
+          <div
+            v-else-if="stat(env.key)?.activeColor"
+            class="text-muted-foreground text-xs"
+          >
+            活跃记录 {{ stat(env.key)?.activeTag || '版本待核对' }} ·
+            {{ stat(env.key)?.activeColor }}
+          </div>
           <a-divider class="my-2" />
           <div class="text-xs">
             部署目标：

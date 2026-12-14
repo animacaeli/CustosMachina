@@ -1,30 +1,48 @@
 <script lang="ts" setup>
 import type { ReleaseItem } from '#/api/release';
 
-import { computed, onBeforeUnmount, ref, watch } from 'vue';
+import {
+  computed,
+  onBeforeUnmount,
+  onMounted,
+  ref,
+  shallowRef,
+  watch,
+} from 'vue';
 
 import { LoadingOutlined } from '@ant-design/icons-vue';
-import { message, Modal } from 'ant-design-vue';
+import { message } from 'ant-design-vue';
 
 import {
   createReleaseApi,
   getActiveColorApi,
-  getPassedTagsApi,
   getReleaseApi,
   getReleasesApi,
   promoteReleaseApi,
 } from '#/api/release';
 import AiAssist from '#/components/ai-assist.vue';
 
+import { useReleaseTarget } from './use-release-target';
+
 defineOptions({ name: 'ReleaseDrawer' });
 
 const props = defineProps<{
   env: 'canary' | 'prod' | 'test';
-  open: boolean;
-  projectId: number | undefined;
+  projectId: number;
+  projectName: string;
 }>();
 
-const emit = defineEmits<{ close: [] }>();
+const emit = defineEmits<{ changed: []; close: [] }>();
+const {
+  checkTarget,
+  checking,
+  passedTags,
+  problem,
+  selectedTag,
+  target,
+  targetLabel,
+} = useReleaseTarget(props.projectId, props.env);
+let disposed = false;
 
 // P8-M2：发布前检查的场景上下文（借 content 字段带结构化信息，模型按提示词用工具自查）
 const releaseCheckContext = computed(() => ({
@@ -48,7 +66,7 @@ const anyRunning = computed(() =>
   list.value.some((r) => r.status === 'running'),
 );
 let listPoll: ReturnType<typeof setInterval> | undefined;
-watch(anyRunning, (running) => {
+watch(anyRunning, async (running, previous) => {
   if (running && !listPoll) {
     listPoll = setInterval(() => {
       load().catch((error) => console.warn('[load]', error));
@@ -56,14 +74,21 @@ watch(anyRunning, (running) => {
   } else if (!running) {
     if (listPoll) clearInterval(listPoll);
     listPoll = undefined;
+    if (previous && !disposed) {
+      await checkTarget();
+      if (disposed) return;
+      emit('changed');
+      await loadActiveColor();
+    }
   }
 });
 onBeforeUnmount(() => {
+  disposed = true;
   if (listPoll) clearInterval(listPoll);
   stopReleasePoll();
 });
 async function loadActiveColor() {
-  if (props.env !== 'prod' || !props.projectId) {
+  if (props.env !== 'prod' || target.value?.runtime !== 'compose') {
     activeColor.value = '';
     return;
   }
@@ -84,10 +109,13 @@ async function doPromote() {
   try {
     await promoteReleaseApi(props.projectId);
     message.success('已转正：容器名与 nginx conf 已切换为稳态名');
-    await loadActiveColor();
   } catch {
     // 拦截器已提示
   } finally {
+    if (!disposed) {
+      await refresh();
+      emit('changed');
+    }
     promoting.value = false;
   }
 }
@@ -131,10 +159,27 @@ const page = ref(1);
 const size = ref(10);
 const loading = ref(false);
 
-const passedTags = ref<string[]>([]);
-const selectedTag = ref<string | undefined>();
+const pending = shallowRef<{ tag: string; repeat: boolean }>();
+const listFailed = shallowRef(false);
 const releasing = ref(false);
 const deployingTag = ref<null | string>(null); // 行级 loading：只转圈当前部署的标签
+
+const canPublish = computed(
+  () =>
+    !!target.value &&
+    !checking.value &&
+    !releasing.value &&
+    !anyRunning.value &&
+    !promoting.value &&
+    !loading.value &&
+    !listFailed.value,
+);
+const canSubmit = computed(
+  () =>
+    canPublish.value &&
+    !!selectedTag.value &&
+    passedTags.value.includes(selectedTag.value),
+);
 
 function fmtDuration(secs: number) {
   if (secs > 0) {
@@ -165,6 +210,7 @@ function openLog(record: ReleaseItem) {
     releasePollTimer = setInterval(async () => {
       try {
         const r = await getReleaseApi(record.id);
+        if (disposed || !logOpen.value) return;
         logText.value = r.output || '（无输出）';
         const stMap: Record<string, string> = {
           failed: '失败',
@@ -186,46 +232,16 @@ function openLog(record: ReleaseItem) {
   }
 }
 
-onBeforeUnmount(stopReleasePoll);
-
-// 行内"部署"：对任意历史标签重新执行部署（含当前标签）——回滚即部署旧版本
-async function doDeploy(rel: ReleaseItem) {
-  if (!props.projectId) return;
-  deployingTag.value = rel.tag;
-  releasing.value = true;
-  try {
-    const nr = await createReleaseApi({
-      envType: props.env,
-      projectId: props.projectId,
-      tag: rel.tag,
-    });
-    page.value = 1;
-    await load().catch((error) => console.warn('[load]', error));
-    if (nr.status === 'running') {
-      message.info('发布进行中（蓝绿），日志中查看实时进度');
-      openLog(nr);
-    } else if (nr.status === 'success') {
-      message.success(`已部署 ${nr.tag}`);
-      await loadActiveColor();
-    } else {
-      message.error(`部署失败：${(nr.output ?? '').slice(0, 200)}`);
-    }
-  } catch {
-    // 部署错误由拦截器提示
-  } finally {
-    releasing.value = false;
-    deployingTag.value = null;
-  }
-}
-
 const envTitles: Record<string, string> = {
   canary: '灰度环境发布',
   prod: '正式环境发布',
   test: '测试环境发布',
 };
 
+let listRequest = 0;
 async function load() {
-  if (!props.projectId) return;
+  if (disposed) return;
+  const request = ++listRequest;
   loading.value = true;
   try {
     const res = await getReleasesApi({
@@ -234,87 +250,83 @@ async function load() {
       projectId: props.projectId,
       size: size.value,
     });
+    if (disposed || request !== listRequest) return;
+    listFailed.value = false;
     list.value = res.items ?? [];
     total.value = res.total ?? 0;
+  } catch {
+    if (request === listRequest) listFailed.value = true;
   } finally {
-    loading.value = false;
+    if (request === listRequest) loading.value = false;
   }
 }
 
-watch(
-  () => props.projectId,
-  () => {
-    page.value = 1; // 换项目回到第一页，避免停在新项目不存在的页码
-  },
-);
+async function refresh() {
+  await Promise.all([load(), checkTarget()]);
+  if (!disposed) await loadActiveColor();
+}
+onMounted(refresh);
+watch(page, load);
 
-watch(
-  () => [props.open, props.projectId, page.value],
-  async () => {
-    if (!props.open || !props.projectId) return;
-    await Promise.all([
-      load().catch((error) => console.warn('[load]', error)),
-      loadActiveColor(),
-    ]);
-    try {
-      passedTags.value = await getPassedTagsApi(props.projectId, props.env);
-    } catch {
-      passedTags.value = [];
-    }
-  },
-);
-
-// 正式环境发布是不可逆高危操作（影响线上流量）：确认层级必须高于行级部署
-// （v0.12.0 审计 UI 严重项——此前"手滑即生产"）。回显当前活跃色与将切到的色。
-async function doRelease() {
-  if (!props.projectId || !selectedTag.value) {
-    message.warning('请选择要发布的标签');
-    return;
+function confirmRelease(record?: ReleaseItem) {
+  if (!canPublish.value) return;
+  if (record) {
+    if (
+      record.projectId !== props.projectId ||
+      record.envType !== props.env ||
+      record.status === 'running'
+    )
+      return;
+    pending.value = { tag: record.tag, repeat: true };
+  } else if (canSubmit.value && selectedTag.value) {
+    pending.value = { tag: selectedTag.value, repeat: false };
   }
-  if (props.env === 'prod') {
-    const from = activeColor.value || '无（首次发布）';
-    const to = activeColor.value === 'blue' ? 'green' : 'blue';
-    Modal.confirm({
-      title: `正式环境发布 ${selectedTag.value}？`,
-      content:
-        `蓝绿切换：${from} → ${to}，切换后线上流量进入新颜色域。\n` +
-        '健康门禁通过后自动切流，异常时新域销毁、线上零影响。',
-      okButtonProps: { danger: true },
-      okText: '发布',
-      onOk: () => executeRelease(),
-    });
-    return;
-  }
-  await executeRelease();
 }
 
 async function executeRelease() {
-  const tag = selectedTag.value;
-  if (!props.projectId || !tag) return;
+  const request = pending.value;
+  const binding = target.value;
+  if (!canPublish.value || !binding || !request || disposed) return;
+  if (
+    !request.repeat &&
+    (!canSubmit.value || selectedTag.value !== request.tag)
+  )
+    return;
+  pending.value = undefined;
   releasing.value = true;
+  deployingTag.value = request.repeat ? request.tag : null;
   try {
     const rel = await createReleaseApi({
       drainSecs: drainSecs.value || undefined,
       envType: props.env,
       projectId: props.projectId,
-      tag,
+      expectedTarget: {
+        runtime: binding.runtime,
+        serverId: binding.serverId,
+        clusterId: binding.clusterId ?? 0,
+      },
+      tag: request.tag,
     });
+    if (disposed) return;
     selectedTag.value = undefined;
     page.value = 1;
-    await load().catch((error) => console.warn('[load]', error));
+    await (rel.status === 'running' ? load() : refresh());
+    if (disposed) return;
+    emit('changed');
     if (rel.status === 'running') {
       message.info('发布进行中（蓝绿），日志中查看实时进度');
       openLog(rel);
     } else if (rel.status === 'success') {
       message.success(`已发布 ${rel.tag}`);
-      await loadActiveColor();
     } else {
       message.error(`发布失败：${(rel.output ?? '').slice(0, 200)}`);
     }
   } catch {
-    // 发布错误由拦截器提示
+    // 请求可能已到达服务端，重新核对目标和发布记录。
+    if (!disposed) await refresh();
   } finally {
     releasing.value = false;
+    deployingTag.value = null;
   }
 }
 
@@ -325,14 +337,35 @@ function fmtTime(v: string) {
 
 <template>
   <a-drawer
-    :open="open"
-    :title="envTitles[env] ?? '发布'"
+    open
+    :title="`${envTitles[env]} · ${projectName} (#${projectId})`"
     :width="860"
     @close="emit('close')"
   >
-    <div class="mb-4 flex items-center gap-2">
+    <a-alert
+      v-if="problem || listFailed"
+      class="mb-3"
+      show-icon
+      type="warning"
+      :message="problem || '发布历史读取失败，暂时无法确认进行中的发布。'"
+    >
+      <template #action>
+        <a-button size="small" :loading="checking || loading" @click="refresh">
+          重新检查
+        </a-button>
+      </template>
+    </a-alert>
+    <div v-else-if="targetLabel" class="text-muted-foreground mb-3 text-sm">
+      部署目标 · {{ targetLabel }}
+      <span v-if="!passedTags.length">
+        没有通过 CI 的标签，请在构建记录中检查运行结果。</span
+      >
+    </div>
+    <div class="mb-4 flex flex-wrap items-center gap-2">
       <a-select
         v-model:value="selectedTag"
+        :loading="checking"
+        :disabled="checking || !passedTags.length || releasing"
         :options="passedTags.map((t) => ({ label: t, value: t }))"
         :placeholder="
           passedTags.length === 0
@@ -343,19 +376,19 @@ function fmtTime(v: string) {
         style="width: 320px"
       />
       <a-button
-        :disabled="!selectedTag || anyRunning"
+        :disabled="!canSubmit"
         :loading="releasing || anyRunning"
         danger
         type="primary"
-        @click="doRelease"
+        @click="confirmRelease()"
       >
         {{ anyRunning ? '发布中…' : '发布' }}
       </a-button>
       <a-button
         v-if="props.env === 'prod' && activeColor && !promotedContainer"
-        :disabled="anyRunning"
+        :disabled="!canPublish"
         :loading="promoting"
-        title="确认新版本稳定后点击：容器改名与 conf 切换为稳态名 starveil-*-prod-1"
+        title="确认新版本稳定后点击：容器改名与 conf 切换为项目稳态名"
         @click="doPromote"
       >
         转 正
@@ -380,20 +413,14 @@ function fmtTime(v: string) {
           </a-button>
         </template>
       </AiAssist>
-      <a-tooltip
-        v-if="env === 'prod'"
-        :title="
-          activeColor
-            ? `当前承载流量的颜色域（本次发布将落到另一半颜色域，健康检查通过后才切换）`
-            : '尚未启用蓝绿：首次正式发布将创建蓝色域并切换流量'
-        "
+      <a-tag
+        v-if="env === 'prod' && target?.runtime === 'compose' && activeColor"
+        :color="activeColor === 'blue' ? 'blue' : 'green'"
       >
-        <a-tag :color="activeColor === 'blue' ? 'blue' : 'green'">
-          活跃色：{{ activeColor || '未启用' }}
-        </a-tag>
-      </a-tooltip>
+        活跃色：{{ activeColor }}
+      </a-tag>
       <a-tooltip
-        v-if="env === 'prod'"
+        v-if="env === 'prod' && target?.runtime === 'compose'"
         title="蓝绿 drain 窗口（秒）：存量连接在旧颜色上跑完的等待时间"
       >
         <a-input-number
@@ -458,27 +485,45 @@ function fmtTime(v: string) {
           </a-tag>
         </template>
         <template v-else-if="column.key === 'action'">
-          <a-popconfirm
-            :title="`部署 ${record.tag} 到${envTitles[props.env] ?? ''}，确认？`"
-            @confirm="doDeploy(record)"
+          <a-button
+            :disabled="!canPublish || record.status === 'running'"
+            :loading="
+              record.status === 'running' || deployingTag === record.tag
+            "
+            size="small"
+            type="link"
+            @click="confirmRelease(record)"
           >
-            <a-button
-              :disabled="record.status === 'running' || anyRunning"
-              :loading="
-                record.status === 'running' || deployingTag === record.tag
-              "
-              size="small"
-              type="link"
-            >
-              部署
-            </a-button>
-          </a-popconfirm>
+            重发
+          </a-button>
           <a-button size="small" type="link" @click="openLog(record)">
             日志
           </a-button>
         </template>
       </template>
     </a-table>
+
+    <a-modal
+      :open="!!pending"
+      :title="pending?.repeat ? '按历史标签重新发布' : '确认发布'"
+      :ok-button-props="{ danger: true, disabled: !canPublish }"
+      ok-text="确认发布"
+      @cancel="pending = undefined"
+      @ok="executeRelease"
+    >
+      <p>项目 · {{ projectName }} (#{{ projectId }})</p>
+      <p>环境 · {{ envTitles[env] }} · {{ targetLabel }}</p>
+      <p>标签 · {{ pending?.tag }}</p>
+      <p v-if="pending?.repeat">
+        将重新读取此标签对应的部署文件，内容可能与历史发布不同。
+      </p>
+      <p v-if="env !== 'test' && target?.runtime === 'compose'">
+        目标主机需配置业务入口探测地址。切流后若无法核对实际容器，将保留新旧容器并暂停后续发布。
+      </p>
+      <p v-if="env === 'prod'">
+        本次操作可能改变线上流量。若切换结果不明，请核对实际入口后再操作。
+      </p>
+    </a-modal>
 
     <a-modal
       v-model:open="logOpen"

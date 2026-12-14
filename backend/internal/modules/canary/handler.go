@@ -41,7 +41,7 @@ func (h *Handler) list(c *gin.Context) {
 		httpx.FailServer(c, err)
 		return
 	}
-	httpx.OK(c, gin.H{"policies": ps, "publishedVersion": current})
+	httpx.OK(c, gin.H{"policies": ps, "publishedVersion": current.Version, "needsReview": current.Uncertain})
 }
 
 func (h *Handler) create(c *gin.Context) {

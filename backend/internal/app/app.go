@@ -33,6 +33,7 @@ import (
 	"github.com/custos-machina/backend/internal/pkg/crypto"
 	"github.com/custos-machina/backend/internal/pkg/database"
 	jwtpkg "github.com/custos-machina/backend/internal/pkg/jwt"
+	"github.com/custos-machina/backend/internal/pkg/projlock"
 	"github.com/custos-machina/backend/internal/server"
 )
 
@@ -165,6 +166,13 @@ func init() {
 		}
 		return observ.BackfillO2RuleNames(db)
 	})
+	database.RegisterGoHook("0018", func(db *gorm.DB) error {
+		if err := addColIfMissing(&release.BGState{}, "ActiveReleaseID", "active_release_id")(db); err != nil {
+			return err
+		}
+		return db.AutoMigrate(&projlock.Pending{})
+	})
+	database.RegisterGoHook("0019", canary.MigratePublished)
 }
 
 // ProvideDBModelList 全量模型清单（模块在此登记）——Migrate 与跳级回归测试共用。

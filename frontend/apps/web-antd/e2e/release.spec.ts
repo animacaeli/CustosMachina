@@ -55,3 +55,91 @@ test('发布走确认抽屉：点击打开发布面板、取消不产生发布�
   await page.waitForTimeout(500); // 关闭动画期间潜在的迟发请求
   expect(releasePosts, '取消抽屉不应触发发布请求').toEqual([]);
 });
+
+test('切换项目后不沿用标签，同标签必须重选，确认展示目标且取消无副作用', async ({
+  page,
+}) => {
+  const projects = [1, 2, 3].map((id) => ({
+    id,
+    name: `release-demo-${id}`,
+    repoPath: `org/demo-${id}`,
+  }));
+  const success = (data: unknown) => ({ json: { code: 0, data } });
+  const posts: string[] = [];
+  await page.route('**/api/projects', (route) =>
+    route.fulfill(success(projects)),
+  );
+  await page.route(/\/api\/projects\/[123]$/, (route) => {
+    const id = Number(route.request().url().split('/').at(-1));
+    return route.fulfill(
+      success({
+        project: projects[id - 1],
+        targets: [
+          {
+            projectId: id,
+            envType: 'prod',
+            runtime: 'compose',
+            serverId: id + 10,
+          },
+        ],
+      }),
+    );
+  });
+  await page.route('**/api/releases**', (route) => {
+    const req = route.request();
+    const url = new URL(req.url());
+    if (req.method() === 'POST') {
+      posts.push(req.url());
+      return route.abort();
+    }
+    const id = url.searchParams.get('projectId');
+    if (url.pathname.endsWith('/passed-tags')) {
+      return route.fulfill(success(id === '2' ? [] : ['v1.1.0']));
+    }
+    return route.fulfill(
+      success(
+        url.pathname.endsWith('active-color')
+          ? { color: 'blue', promoted: '' }
+          : { items: [], total: 0 },
+      ),
+    );
+  });
+  await page.goto('/envs/prod');
+  const open = (id: number) =>
+    page
+      .locator('tr', { hasText: `release-demo-${id}` })
+      .getByRole('button', { name: '发 布' })
+      .click();
+  const drawer = page.locator('.ant-drawer-content:visible');
+  const publish = drawer.getByRole('button', { name: '发 布' });
+  const choose = async () => {
+    await drawer.locator('.ant-select-selector').click();
+    await page
+      .locator('.ant-select-item-option-content:visible')
+      .filter({ hasText: 'v1.1.0' })
+      .first()
+      .click();
+  };
+  await open(1);
+  await expect(drawer.getByText(/Compose 主机 #11/)).toBeVisible();
+  await choose();
+  await expect(publish).toBeEnabled();
+  await drawer.locator('.ant-drawer-close').click();
+  await open(2);
+  await expect(drawer.getByText(/暂无已通过 CI/)).toBeVisible();
+  await expect(drawer.getByText('v1.1.0')).toHaveCount(0);
+  await expect(publish).toBeDisabled();
+  await drawer.locator('.ant-drawer-close').click();
+  await open(3);
+  await expect(drawer.getByText(/Compose 主机 #13/)).toBeVisible();
+  await expect(publish).toBeDisabled();
+  await choose();
+  await publish.click();
+  const dialog = page.locator('.ant-modal-content:visible');
+  await expect(dialog).toContainText('release-demo-3');
+  await expect(dialog).toContainText('Compose 主机 #13');
+  await expect(dialog).toContainText('v1.1.0');
+  await dialog.getByRole('button', { name: /取\s*消/ }).click();
+  await expect(dialog).toHaveCount(0);
+  expect(posts).toEqual([]);
+});

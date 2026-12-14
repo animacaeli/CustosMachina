@@ -23,7 +23,7 @@ type Policy struct {
 	HeaderValue      string         `gorm:"size:128" json:"headerValue"`
 	TrafficPercent   int            `json:"trafficPercent"`
 	BoundTag         string         `gorm:"size:128" json:"boundTag"` // 绑定的 canary 标签部署
-	Enabled          bool           `gorm:"not null;default:true" json:"enabled"`
+	Enabled          bool           `gorm:"not null" json:"enabled"`
 	PublishedVersion int            `gorm:"not null;default:0" json:"publishedVersion"` // 0=未发布
 	CreatedAt        time.Time      `json:"createdAt"`
 	UpdatedAt        time.Time      `json:"updatedAt"`
@@ -33,4 +33,4 @@ type Policy struct {
 func (Policy) TableName() string { return "canary_policies" }
 
 // Models 返回本模块需要自动迁移的模型。
-func Models() []any { return []any{&Policy{}} }
+func Models() []any { return []any{&Policy{}, &Published{}} }

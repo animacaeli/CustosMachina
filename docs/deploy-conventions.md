@@ -1,24 +1,21 @@
 # compose 部署约定与 nginx 接入规范
 
-> 第四阶段 M5 文档（docs/plan-phase4-runtime.md 第三节第 5 项）：蓝绿之外 nginx 不扩功能，
-> 本文把既有的隐式约定写成接入规范。业务项目接入平台部署前应对照本文自查。
+> 以下说明适用于当前工作区。由 v0.15.0 升级时，先完成第二节的业务入口接入。未配置探测地址时，平台会在切流前停止。k3s 和测试槽位不使用这项检查。
 
 ## 一、隔离域命名（平台管理，业务方不取名）
 
 | 域名 | 用途 | 生成处 |
 |---|---|---|
 | `<proj>-prod-blue` / `<proj>-prod-green` | 正式环境蓝绿双域 | release 蓝绿发布 |
-| `<proj>-canary` | 灰度实例 | release 灰度发布 |
-| `<proj>-test-<slot>` | 测试槽位（dev1/dev2…） | slots 模块 |
+| `<proj>-<灰度标签>` | 版本化灰度域，如 `demo-canary-20261214-ab` | release 灰度发布 |
+| `<proj>-<slot>` | 测试槽位，如 `demo-dev1`。兼容旧名 `<proj>-test-<slot>` | slots 模块 |
 
 `<proj>` 为项目名经 `strx.NormalizeName` 归一化（小写、非法字符转 `-`）。
 所有 compose 文件落目标机 `/opt/custos-machina/compose/<域名>/compose.yaml`。
 
 ## 二、nginx 接入约定
 
-平台管理的 nginx 配置只有一个文件：目标机的
-`/opt/custos-machina/canary/<proj>.conf`（宿主 nginx 与 nginx 容器两种承载均探测支持，
-写入后 `nginx -t` 通过才 reload，失败自动还原备份）。**该文件整份由平台渲染，不要手工编辑。**
+平台负责生成一个 http 级片段。宿主 nginx 引用 `/opt/custos-machina/canary/<proj>.conf`，名为 `nginx` 的容器使用 `/etc/nginx/conf.d/<proj>.conf`。**不要手工编辑平台片段。** 业务 server、证书和探测地址由部署方维护。
 
 ### 1. external network（既定接入规范）
 
@@ -39,34 +36,42 @@ compose 项目 `<proj>-prod-blue` 的 `server` 服务容器名为 `<proj>-prod-b
 
 ```nginx
 upstream <proj>-prod-upstream { server <proj>-prod-blue-server-1:80; }  # 活跃颜色域
-upstream <proj>-canary-upstream { server <proj>-canary-server-1:80; }   # 有灰度策略时
+upstream <proj>-canary-upstream { server <proj>-<灰度标签>-server-1:80; }   # 有灰度策略时
 ```
 
-**入口服务名约定为 `server`**（canary/蓝绿渲染都按此拼容器名；其他名字的服务不会被引流）。
+示例使用旧版 `server` 服务名称。占位符模板通常生成 `<域名>-1`，转正后的正式入口为 `<proj>-prod-1`。排查时以部署返回的入口容器和实际 nginx upstream 为准。历史单灰度域 `<proj>-canary` 仍可能存在。遇到路由待核对时，按[维护期操作说明](maintenance-progress.md#路由待核对时如何处理)核对后再清理。
 
-### 3. 业务 server 块引用平台变量（自行管理域名/证书的 server 块）
+### 3. 业务入口探测
 
-平台 conf 是 http 级片段，业务 server 块按需引用：
+蓝绿、灰度、转正、策略发布共用这项检查。平台通过 SSH 在目标主机发请求。以下示例假设项目名为 `demo`，正式与灰度共用一台主机及业务入口。
+
+1. 在目标主机准备 `curl`、Docker 和可读的 `/opt/custos-machina/canary/demo.probe`。文件只写一行，例如 `https://app.example.com/health`。该 URL 应使用业务虚拟主机、真实业务代理规则和无副作用的 GET 路径。不要填凭据、查询参数、跳转页、静态成功页或 18999 诊断入口。
+2. 确认业务端口能从主机的 `127.0.0.1` 访问。容器模式需要将该端口发布给主机。请求保留原域名、Host 及 TLS 校验，忽略代理环境变量。业务容器须使用独立 Docker IPv4 地址，在 80 端口接收来自 nginx 的请求。
+3. 将下列指令合入现有业务 location。平台片段在 http 上下文定义变量。使用带标点的项目名时，变量前缀将下划线、短横线和点分别编码为 `_5f`、`_2d`、`_2e`，例如 `api-v2` 使用 `$api_2dv2_route`。平台文件首行也会列出实际变量名。
 
 ```nginx
 server {
     listen 443 ssl;
     server_name app.example.com;
-    # ...证书等自行配置...
+    # 沿用业务证书等配置
     location / {
-        proxy_pass http://<proj>-prod-upstream;   # 正式流量（蓝绿切换 = 平台改写 upstream + reload）
-        # 灰度命中时切 canary（无灰度策略可省略）：
-        # set $backend <proj>-prod-upstream;
-        # if ($<proj>_canary_hit) { set $backend <proj>-canary-upstream; }
-        # if ($<proj>_traffic_split = canary) { set $backend <proj>-canary-upstream; }
-        # proxy_pass http://$backend;
+        proxy_pass http://$demo_route;
+        proxy_set_header X-Custos-Probe "";
+        proxy_hide_header X-Custos-Route;
+        add_header X-Custos-Route $demo_receipt always;
     }
 }
 ```
 
-灰度变量说明：`$<proj>_canary_hit`（请求头策略命中为 1）、
-`$<proj>_traffic_split`（流量策略，值 canary/stable）。
-测试入口：`canary-test.<proj>.local:18999`（同机 `curl --resolve canary-test.<proj>.local:18999:127.0.0.1 http://...:18999/` 验证分流；非 80，避免任意 Host 头访问）。
+首次接入时，需要让新业务配置和平台生成的变量一起通过 nginx 校验。先在隔离环境演练。升级窗口内保留原配置副本，将新 server 文件准备在磁盘，等平台写入对应片段后统一执行校验和 reload。不要在变量尚未定义时单独加载新 server。核对现有的 `proxy_set_header` 和 `add_header` 继承规则，保留原业务所需的请求头与响应头。探测路径须绕过缓存。
+
+**切流判据**　每次渲染都会生成新的探测键和配置标识。普通请求不会得到探测头。探测请求的 `X-Custos-Route` 必须同时包含本轮配置标识和 nginx 实际连接的 `$upstream_addr`，地址必须匹配运行中目标容器的 IP 和端口，响应须为 2xx。请求头策略会发送匹配请求。比例策略使用固定抽样键覆盖正式和灰度分桶，正常用户仍按原地址与 User-Agent 分流。100% 灰度时额外探测正式后端的可回切性。无分流时只探测正式入口，灰度候选单独检查容器健康。
+
+同一项目的请求头规则共用一个键，可以匹配多个值。键名可用英文字母、数字与连字符，`Host` 和 `X-Custos-Probe` 保留。升级前请核对已有规则。管理员显式发布后才会更新分流快照。
+
+**故障处理**　预检失败时尚未写入 nginx。发出变更后，探测不一致、超时、断连或落库失败都会保留现场并阻断该项目的路由变更。按[待核对处理流程](maintenance-progress.md#路由待核对时如何处理)确认后再清理。探测覆盖配置的单个业务入口，外部 DNS、CDN、其他域名和多机负载均衡仍需单独验收。
+
+诊断入口 `canary-test.<proj>.local:18999` 仅用于排查路由。它不能替代业务入口探测。
 
 ### 4. 为什么不做运行时 resolver 解析
 
@@ -85,6 +90,7 @@ server {
 5. 长连接（SSE/WebSocket）客户端必须实现重连——drain 超时后旧颜色域销毁，长连接被硬切；
 6. DB 迁移只加不改不删（加表/加可空列）——否则回滚（重新发布旧 tag）可能不兼容旧代码，
    需人工评估。
+7. 已按第二节配置业务入口、探测地址与上游地址回执，已验证脚本能通过 SSH 从业务请求核对容器。
 
 ## 四、compose 期能力边界（不自建清单）
 

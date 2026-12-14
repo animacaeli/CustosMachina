@@ -98,7 +98,11 @@ func (h *Handler) get(c *gin.Context) {
 	}
 	p, targets, err := h.svc.Get(c.Request.Context(), id)
 	if err != nil {
-		httpx.FailNotFound(c, err.Error())
+		if err == ErrNotFound {
+			httpx.FailNotFound(c, err.Error())
+		} else {
+			httpx.FailServer(c, err)
+		}
 		return
 	}
 	httpx.OK(c, gin.H{"project": p, "targets": targets})

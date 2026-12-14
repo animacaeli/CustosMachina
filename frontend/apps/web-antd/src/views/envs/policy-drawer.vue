@@ -2,7 +2,7 @@
 import type { CanaryPolicy } from '#/api/canary';
 import type { Project } from '#/api/projects';
 
-import { computed, reactive, ref, watch } from 'vue';
+import { computed, reactive, ref, shallowRef, watch } from 'vue';
 
 import { message } from 'ant-design-vue';
 
@@ -26,15 +26,27 @@ const emit = defineEmits<{ close: [] }>();
 
 const list = ref<CanaryPolicy[]>([]);
 const publishedVersion = ref(0);
+const needsReview = shallowRef(false);
+const hasEnabled = computed(() => list.value.some((row) => row.enabled));
 const loading = ref(false);
 const canaryTags = ref<string[]>([]);
 const publishing = ref(false);
+const canPublish = computed(
+  () =>
+    !loading.value &&
+    (hasEnabled.value || needsReview.value || publishedVersion.value > 0),
+);
+const versionText = computed(() => {
+  if (needsReview.value) return '待核对';
+  return publishedVersion.value === 0 ? '无' : `v${publishedVersion.value}`;
+});
 
 async function load() {
   if (!props.project) return;
   loading.value = true;
   try {
     const res = await getCanaryPoliciesApi(props.project.id);
+    needsReview.value = res.needsReview;
     list.value = res.policies ?? [];
     publishedVersion.value = res.publishedVersion ?? 0;
     try {
@@ -149,7 +161,7 @@ async function doPublish() {
   publishing.value = true;
   try {
     const res = await publishCanaryApi(props.project.id);
-    message.success(`已发布策略 v${res.version}（nginx 已 reload）`);
+    message.success(`已发布策略 v${res.version}，业务入口探测通过`);
     await load();
   } catch {
     // 拦截器提示
@@ -161,6 +173,13 @@ async function doPublish() {
 
 <template>
   <a-drawer :open="open" title="灰度策略" :width="920" @close="emit('close')">
+    <a-alert
+      v-if="needsReview"
+      class="mb-3"
+      show-icon
+      type="warning"
+      message="旧版生效策略无法完整还原。请先核对实际入口和下方规则，再发布整组策略。"
+    />
     <a-alert show-icon type="info" style="margin-bottom: 0.75rem">
       <template #message>
         请求头命中优先进灰度；未命中按流量比例（当前启用总和
@@ -168,17 +187,28 @@ async function doPublish() {
           {{ trafficSum }}% / 上限 {{ cap }}%
         </a-typography-text>
         ）。策略增删改不立即生效，需「发布」整体替换（当前生效版本
-        {{ publishedVersion === 0 ? '无' : `v${publishedVersion}` }}）。
+        {{ versionText }}）。
       </template>
     </a-alert>
 
     <div class="mb-4 flex gap-2">
       <a-button type="primary" @click="openCreate">新增策略</a-button>
       <a-popconfirm
-        title="发布 = 把当前启用策略整体生效并 reload nginx，确认？"
+        :title="
+          hasEnabled
+            ? '确认用当前启用的策略替换线上分流规则？'
+            : '当前没有启用的策略。确认关闭灰度分流，全部流量回到正式环境？'
+        "
         @confirm="doPublish"
       >
-        <a-button :loading="publishing" danger type="primary">发布</a-button>
+        <a-button
+          :disabled="!canPublish"
+          :loading="publishing"
+          danger
+          type="primary"
+        >
+          发布
+        </a-button>
       </a-popconfirm>
     </div>
 

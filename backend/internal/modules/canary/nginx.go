@@ -1,123 +1,119 @@
 package canary
 
 import (
+	"crypto/rand"
 	"fmt"
+	"regexp"
 	"strings"
+
+	"github.com/custos-machina/backend/internal/pkg/routeprobe"
 )
 
-// renderNginx 渲染 compose 期的 nginx 配置（CanaryRenderer 的 compose 实现）。
-//
-// 约定（需与项目部署拓扑匹配，实测点）：
-//   - 单域模式（activeColor 空）：正式实例 = compose 项目 <proj>-prod（存量项目）
-//   - 蓝绿模式（activeColor=blue|green）：正式实例 = compose 项目 <proj>-prod-<color>，
-//     conf 的 prod upstream 直切活跃色域名（reload 后 nginx 重新解析容器名；
-//     非活跃色容器不存在，其域名不能出现在 conf，否则 nginx -t 失败）
-//   - 灰度实例：compose 项目 <proj>-canary（upstream 名 <proj>-canary）
-//   - 命中任一请求头策略 → <proj>-canary；未命中 → split_clients 按 traffic 比例
-//   - 多条 traffic 策略按比例加权（10 与 20 → 命中流量池的请求 1:2 分流）
-//
-// 配置写入目标机 /opt/custos-machina/canary/<proj>.conf（server 块内 include 用）。
-// 蓝绿与灰度共写此文件：整份渲染单写者在本模块，发布切换（release）经 FullConf 调用。
-// backendsConf 渲染所需的实际容器后端（由调用方查状态表后传入；空=按旧规则推断）。
+// 空值仅用于未记录过入口的单域存量项目。
 type backendsConf struct {
-	prodBackend   string // 转正容器（稳态）或活跃域容器（含优先级，调用方已裁决）
-	canaryBackend string // 版本化灰度域容器
+	prodBackend   string
+	canaryBackend string
 }
 
 func renderNginx(proj string, policies []Policy, activeColor string, backends backendsConf) (string, error) {
-	var headers, traffic []Policy
+	c, err := renderConfig(proj, policies, activeColor, backends)
+	return c.Content, err
+}
+
+var headerName = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9-]*$`)
+
+func validHeader(key string) bool {
+	return headerName.MatchString(key) && !strings.EqualFold(key, "X-Custos-Probe") && !strings.EqualFold(key, "Host")
+}
+
+// 同一份配置用于业务 server 的 proxy_pass 与 18999 诊断入口。
+// 核对依据为实际业务请求的 upstream_addr，不能用诊断入口替代业务入口。
+func renderConfig(proj string, policies []Policy, activeColor string, backends backendsConf) (routeprobe.Config, error) {
+	c := routeprobe.Config{Project: proj, Key: rand.Text(), Generation: rand.Text()}
+	c.Prod = strings.TrimSuffix(backends.prodBackend, ":80")
+	if c.Prod == "" {
+		c.Prod = proj + "-prod-server-1"
+		if activeColor != "" {
+			c.Prod = proj + "-prod-" + activeColor + "-server-1"
+		}
+	}
+	var headers []Policy
 	for _, p := range policies {
 		switch p.Type {
 		case TypeHeader:
+			if !validHeader(p.HeaderKey) || strings.ContainsAny(p.HeaderValue, "\r\n") {
+				return c, fmt.Errorf("无效或保留的灰度请求头 %q", p.HeaderKey)
+			}
+			if c.Header != "" && !strings.EqualFold(c.Header, p.HeaderKey) {
+				return c, fmt.Errorf("同一项目的请求头策略须使用相同的键")
+			}
+			c.Header, c.Value = p.HeaderKey, p.HeaderValue
 			headers = append(headers, p)
 		case TypeTraffic:
-			traffic = append(traffic, p)
+			c.Percent += p.TrafficPercent
 		}
 	}
-	if len(headers) == 0 && len(traffic) == 0 && activeColor == "" {
-		return "", fmt.Errorf("没有启用的策略")
+	if c.Percent < 0 || c.Percent > 100 {
+		return c, fmt.Errorf("灰度流量比例超出范围")
 	}
-
-	// prod upstream 后端：调用方传入的实际容器名（转正/活跃域记录，两代命名统一）；
-	// 空 = 按活跃色旧规则推断（存量项目/未记录）
-	prodBackend := backends.prodBackend
-	if prodBackend == "" {
-		prodBackend = fmt.Sprintf("%s-prod-server-1:80", proj)
-		if activeColor != "" {
-			prodBackend = fmt.Sprintf("%s-prod-%s-server-1:80", proj, activeColor)
+	if len(headers) > 0 || c.Percent > 0 {
+		c.Canary = strings.TrimSuffix(backends.canaryBackend, ":80")
+		if c.Canary == "" {
+			c.Canary = proj + "-canary-server-1"
 		}
 	}
 
 	var b strings.Builder
-	b.WriteString("# 由 CustosMachina 生成，请勿手工编辑（聚合发布会整体覆盖）\n")
-	if activeColor != "" {
-		fmt.Fprintf(&b, "# 蓝绿模式：活跃颜色 %s（切换 = 整份重写本文件 + reload）\n", activeColor)
+	// nginx 变量名只支持字母、数字和下划线。转义后相近的项目名不会共用变量。
+	v := strings.NewReplacer("_", "_5f", "-", "_2d", ".", "_2e").Replace(proj)
+	fmt.Fprintf(&b, "# CustosMachina %s, proxy_pass http://$%s_route, add_header X-Custos-Route $%s_receipt always\n", proj, v, v)
+	fmt.Fprintf(&b, "upstream %s-prod-upstream { server %s:80; }\n", proj, c.Prod)
+	if c.Canary != "" {
+		fmt.Fprintf(&b, "upstream %s-canary-upstream { server %s:80; }\n", proj, c.Canary)
 	}
 
-	// 请求头映射：任一命中 → canary（输入变量取首个策略的 headerKey；
-	// 多个 header 策略共用同一 key 时合并值，不同 key 的多策略暂不支持——
-	// 实际场景一个 key + 多个 value 已覆盖）
 	if len(headers) > 0 {
-		// headerKey → nginx 变量名：x-canary → $http_x_canary
-		nginxVar := "$http_" + strings.ReplaceAll(headers[0].HeaderKey, "-", "_")
-		fmt.Fprintf(&b, "map %s $%s_canary_hit {\n", nginxVar, proj)
-		b.WriteString("\tdefault 0;\n")
-		for _, h := range headers {
-			fmt.Fprintf(&b, "\t%q 1;\n", h.HeaderValue)
+		key := strings.ToLower(strings.ReplaceAll(c.Header, "-", "_"))
+		fmt.Fprintf(&b, "map $http_%s $%s_canary_hit {\n\tdefault 0;\n", key, v)
+		for _, p := range headers {
+			fmt.Fprintf(&b, "\t%q 1;\n", p.HeaderValue)
 		}
 		b.WriteString("}\n")
+	} else {
+		fmt.Fprintf(&b, "map $host $%s_canary_hit { default 0; }\n", v)
 	}
-
-	// 流量比例：部署模型只有一个 <proj>-canary 实例，多条 traffic 策略按总和切灰度
-	if len(traffic) > 0 {
-		fmt.Fprintf(&b, "split_clients \"${remote_addr}${http_user_agent}\" $%s_traffic_split {\n", proj)
-		fmt.Fprintf(&b, "\t%.2f%% canary;\n", float64(sumPercents(traffic)))
-		b.WriteString("\t* stable;\n}\n")
+	// 正常流量仍按原来的客户端地址与 UA 分桶。仅本轮随机探测键固定抽样，
+	// 两个输入在 nginx split_clients 的哈希分布中分别位于 99.58% 和 0.68%。
+	if c.Percent > 0 && c.Percent < 100 {
+		fmt.Fprintf(&b, "map $http_x_custos_probe $%s_split_key {\n", v)
+		fmt.Fprintf(&b, "\tdefault \"${remote_addr}${http_user_agent}\";\n\t%s custos308;\n\t%s-split custos161;\n}\n", c.Key, c.Key)
+		fmt.Fprintf(&b, "split_clients \"$%s_split_key\" $%s_traffic_split {\n\t%d.00%% canary;\n\t* stable;\n}\n", v, v, c.Percent)
+	} else if c.Percent == 100 {
+		// 全量灰度时另发一次仅供探测的正式请求，确认正式入口仍可供回切。
+		fmt.Fprintf(&b, "map $http_x_custos_probe $%s_traffic_split { default canary; %s stable; }\n", v, c.Key)
+	} else {
+		fmt.Fprintf(&b, "map $host $%s_traffic_split { default stable; }\n", v)
 	}
-	// 测试入口（真实验证分流效果用；生产入口由业务 server 块引用这些变量）
-	hasH := len(headers) > 0
-	hasT := len(traffic) > 0
-	fmt.Fprintf(&b, "\n# 测试入口：监听 18999\n")
-	fmt.Fprintf(&b, "upstream %s-prod-upstream { server %s; }\n", proj, prodBackend)
-	hasCanary := hasH || hasT
-	if hasCanary {
-		canaryBackend := backends.canaryBackend
-		if canaryBackend == "" {
-			canaryBackend = fmt.Sprintf("%s-canary-server-1:80", proj) // 存量推断
-		}
-		fmt.Fprintf(&b, "upstream %s-canary-upstream { server %s; }\n", proj, canaryBackend)
+	fmt.Fprintf(&b, "map \"$%s_canary_hit:$%s_traffic_split\" $%s_route {\n", v, v, v)
+	if c.Canary != "" {
+		fmt.Fprintf(&b, "\tdefault %s-canary-upstream;\n\t0:stable %s-prod-upstream;\n", proj, proj)
+	} else {
+		fmt.Fprintf(&b, "\tdefault %s-prod-upstream;\n", proj)
 	}
-	fmt.Fprintf(&b, "server {\n")
-	fmt.Fprintf(&b, "\tlisten 18999;\n\tserver_name canary-test.%s.local;\n", proj)
-	fmt.Fprintf(&b, "\tlocation = /_canary_check { return 200 \"backend=$backend\\n\"; }\n")
-	fmt.Fprintf(&b, "\tlocation / {\n")
-	switch {
-	case hasH && hasT:
-		fmt.Fprintf(&b, "\t\tset $backend %s-prod-upstream;\n", proj)
-		fmt.Fprintf(&b, "\t\tif ($%s_canary_hit) { set $backend %s-canary-upstream; }\n", proj, proj)
-		fmt.Fprintf(&b, "\t\tif ($%s_traffic_split = canary) { set $backend %s-canary-upstream; }\n", proj, proj)
-	case hasH:
-		fmt.Fprintf(&b, "\t\tset $backend %s-prod-upstream;\n", proj)
-		fmt.Fprintf(&b, "\t\tif ($%s_canary_hit) { set $backend %s-canary-upstream; }\n", proj, proj)
-	case hasT:
-		fmt.Fprintf(&b, "\t\tset $backend %s_traffic_split;\n", proj)
-		fmt.Fprintf(&b, "\t\tif ($%s_traffic_split = stable) { set $backend %s-prod-upstream; }\n", proj, proj)
-		fmt.Fprintf(&b, "\t\tif ($%s_traffic_split = canary) { set $backend %s-canary-upstream; }\n", proj, proj)
-	default:
-		// 蓝绿项目无灰度策略：测试入口直连活跃色
-		fmt.Fprintf(&b, "\t\tset $backend %s-prod-upstream;\n", proj)
+	b.WriteString("}\n")
+	fmt.Fprintf(&b, "map $http_x_custos_probe $%s_receipt {\n\tdefault \"\";\n", v)
+	fmt.Fprintf(&b, "\t%s \"%s $upstream_addr\";\n\t%s-split \"%s $upstream_addr\";\n}\n", c.Key, c.Generation, c.Key, c.Generation)
+	fmt.Fprintf(&b, `server {
+	listen 18999;
+	server_name canary-test.%s.local;
+	location = /_canary_check { return 200 "backend=$%s_route\n"; }
+	location / {
+		proxy_pass http://$%s_route;
+		proxy_set_header X-Custos-Probe "";
+		add_header X-Backend $%s_route always;
 	}
-	fmt.Fprintf(&b, "\t\tproxy_pass http://$backend;\n")
-	fmt.Fprintf(&b, "\t\tadd_header X-Backend $backend always;\n")
-	fmt.Fprintf(&b, "\t}\n")
-	fmt.Fprintf(&b, "}\n")
-	return b.String(), nil
 }
-
-func sumPercents(ps []Policy) int {
-	s := 0
-	for _, p := range ps {
-		s += p.TrafficPercent
-	}
-	return s
+`, proj, v, v, v)
+	c.Content = b.String()
+	return c, nil
 }

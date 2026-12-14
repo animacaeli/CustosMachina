@@ -23,16 +23,19 @@ type ProjectOut struct {
 	Following  bool `json:"following"`
 	// Envs 每环境运行概览（环境页/项目列表的"一眼判断"列）：
 	// 最近一次发布（tag/状态/时间）+ prod 蓝绿活跃色。两条批量查询，无 N+1。
-	Envs []EnvStatus `json:"envs"`
+	Envs         []EnvStatus `json:"envs"`
+	RoutePending bool        `json:"routePending"`
 }
 
 // EnvStatus 单环境概览。
 type EnvStatus struct {
-	EnvType       string     `json:"envType"`
-	LastTag       string     `json:"lastTag"`
-	LastStatus    string     `json:"lastStatus"`
-	LastReleaseAt *time.Time `json:"lastReleaseAt"`
-	ActiveColor   string     `json:"activeColor"` // prod 蓝绿活跃色；未启用为空
+	EnvType         string     `json:"envType"`
+	LastTag         string     `json:"lastTag"`
+	LastStatus      string     `json:"lastStatus"`
+	LastReleaseAt   *time.Time `json:"lastReleaseAt"`
+	ActiveTag       string     `json:"activeTag"`
+	ActiveReleaseID uint       `json:"activeReleaseId"`
+	ActiveColor     string     `json:"activeColor"` // prod 蓝绿活跃色；未启用为空
 }
 
 // 密文字段绑定（GCM AAD）
@@ -230,64 +233,78 @@ func (s *Service) List(ctx context.Context) ([]ProjectOut, error) {
 	if err := s.db.WithContext(ctx).Order("id").Find(&ps).Error; err != nil {
 		return nil, err
 	}
-	envs := s.envStatusMap(ctx)
 	out := make([]ProjectOut, len(ps))
 	for i, p := range ps {
 		out[i] = toOut(p)
-		out[i].Envs = envs[p.ID]
+	}
+	if err := s.fillEnvs(ctx, out); err != nil {
+		return nil, err
 	}
 	return out, nil
 }
 
-// envStatusMap 项目 ID → 每环境概览。跨模块读模型（releases/blue_green_states），
-// 与 release.ActiveDomainFor 读 projects 表同款约定：模块间只读投影、不引依赖。
-func (s *Service) envStatusMap(ctx context.Context) map[uint][]EnvStatus {
-	var rels []struct {
+// 列表和详情共用同一投影。活跃标签只关联已记录的蓝绿切换，不从最近一次发布猜测。
+func (s *Service) fillEnvs(ctx context.Context, out []ProjectOut) error {
+	if len(out) == 0 {
+		return nil
+	}
+	db := s.db.WithContext(ctx)
+	byID := make(map[uint]*ProjectOut, len(out))
+	for i := range out {
+		byID[out[i].ID] = &out[i]
+	}
+	latest := db.Table("releases").Select("MAX(id)").Where("deleted_at IS NULL").Group("project_id, env_type")
+	pending := db.Table("pending_route_changes")
+	if len(out) == 1 {
+		latest = latest.Where("project_id = ?", out[0].ID)
+		pending = pending.Where("project_id = ?", out[0].ID)
+	}
+	var rows []struct {
 		ProjectID uint
-		EnvType   string
-		Tag       string
-		Status    string
-		CreatedAt time.Time
+		EnvStatus `gorm:"embedded"`
 	}
-	_ = s.db.WithContext(ctx).Table("releases").
-		Select("releases.project_id, releases.env_type, releases.tag, releases.status, releases.created_at").
-		Joins("JOIN (SELECT project_id, env_type, MAX(id) AS max_id FROM releases GROUP BY project_id, env_type) m ON releases.id = m.max_id").
-		Scan(&rels).Error
-	var bgs []struct {
-		ProjectID   uint
-		ActiveColor string
+	if err := db.Table("releases r").
+		Select("r.project_id, r.env_type, r.tag AS last_tag, r.status AS last_status, r.created_at AS last_release_at, "+
+			"bg.active_color, bg.active_release_id, live.tag AS active_tag").
+		Joins("LEFT JOIN blue_green_states bg ON bg.project_id = r.project_id AND r.env_type = 'prod'").
+		Joins("LEFT JOIN releases live ON live.id = bg.active_release_id AND live.project_id = r.project_id AND live.env_type = 'prod'").
+		Where("r.id IN (?)", latest).Scan(&rows).Error; err != nil {
+		return err
 	}
-	_ = s.db.WithContext(ctx).Table("blue_green_states").
-		Select("project_id, active_color").Scan(&bgs).Error
-	colorOf := map[uint]string{}
-	for _, b := range bgs {
-		colorOf[b.ProjectID] = b.ActiveColor
-	}
-	out := map[uint][]EnvStatus{}
-	for _, r := range rels {
-		es := EnvStatus{
-			EnvType: r.EnvType, LastTag: r.Tag, LastStatus: r.Status,
-			LastReleaseAt: &r.CreatedAt,
+	for _, row := range rows {
+		if p := byID[row.ProjectID]; p != nil {
+			p.Envs = append(p.Envs, row.EnvStatus)
 		}
-		if r.EnvType == "prod" {
-			es.ActiveColor = colorOf[r.ProjectID]
-		}
-		out[r.ProjectID] = append(out[r.ProjectID], es)
 	}
-	return out
+	var ids []uint
+	if err := pending.Pluck("project_id", &ids).Error; err != nil {
+		return err
+	}
+	for _, id := range ids {
+		if p := byID[id]; p != nil {
+			p.RoutePending = true
+		}
+	}
+	return nil
 }
 
 func (s *Service) Get(ctx context.Context, id uint) (*ProjectOut, []EnvTarget, error) {
 	var p Project
 	if err := s.db.WithContext(ctx).First(&p, id).Error; err != nil {
-		return nil, nil, ErrNotFound
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, nil, ErrNotFound
+		}
+		return nil, nil, err
 	}
 	var targets []EnvTarget
 	if err := s.db.WithContext(ctx).Where("project_id = ?", id).Order("env_type").Find(&targets).Error; err != nil {
 		return nil, nil, err
 	}
-	out := toOut(p)
-	return &out, targets, nil
+	out := []ProjectOut{toOut(p)}
+	if err := s.fillEnvs(ctx, out); err != nil {
+		return nil, nil, err
+	}
+	return &out[0], targets, nil
 }
 
 // ---- 环境部署目标 ----

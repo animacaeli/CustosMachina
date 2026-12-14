@@ -54,3 +54,25 @@ test('项目总览 → 详情页三环境聚合深链（v0.12.11 回归，v0.12.
     timeout: 10_000,
   });
 });
+
+test('项目总览可新建，路径自动填写且允许修正，保存后进入详情', async ({
+  page,
+}) => {
+  await page.goto('/projects');
+  await page.getByRole('button', { name: '新增项目' }).click();
+  const repo = page.getByPlaceholder('https://gitea.internal/org/repo');
+  const path = page.getByPlaceholder('org/repo', { exact: true });
+  const name = `overview-${Date.now()}`;
+  await page.getByPlaceholder('如 custos-machina').fill(name);
+  await repo.fill('https://example.invalid/team/repo.git');
+  await expect(path).toHaveValue('team/repo');
+  await path.fill('team/custom');
+  await repo.fill('https://example.invalid/team/mirror.git');
+  await expect(path).toHaveValue('team/custom');
+  await page.locator('.ant-modal-footer .ant-btn-primary').click();
+  await expect(page.locator('.ant-drawer-content:visible')).toBeVisible();
+  await page.locator('.ant-drawer-close:visible').click();
+  await expect(page.getByRole('row').filter({ hasText: name })).toContainText(
+    'team/custom',
+  );
+});

@@ -15,6 +15,7 @@ export interface CanaryPolicy {
 
 export async function getCanaryPoliciesApi(projectId: number) {
   return requestClient.get<{
+    needsReview: boolean;
     policies: CanaryPolicy[];
     publishedVersion: number;
   }>(`/canary-policies/${projectId}`);

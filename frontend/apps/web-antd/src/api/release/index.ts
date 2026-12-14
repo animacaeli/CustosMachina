@@ -58,6 +58,7 @@ export async function promoteReleaseApi(projectId: number) {
 
 export async function createReleaseApi(data: {
   drainSecs?: number;
+  expectedTarget: { clusterId: number; runtime: string; serverId: number };
   envType: string;
   projectId: number;
   tag: string;

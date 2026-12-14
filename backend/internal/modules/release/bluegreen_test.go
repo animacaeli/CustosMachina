@@ -8,16 +8,23 @@ import (
 	"time"
 
 	"gorm.io/gorm"
+
+	"github.com/custos-machina/backend/internal/pkg/routeprobe"
 )
 
 // fakeDeployer 记录蓝绿链路的部署侧调用，可编程失败点。
 type fakeDeployer struct {
-	deployed  []string
-	destroyed []string
-	confProjs []string
-	waitErr   map[string]error // 按域名注入健康门禁失败
-	confErr   error
-	envSegs   []string // v0.14.1：{env} 段记录（断言 prod 恒 prod）
+	deployed     []string
+	destroyed    []string
+	confProjs    []string
+	waitErr      map[string]error // 按域名注入健康门禁失败
+	confErr      error
+	probeErr     error
+	probeOutput  string
+	probeScripts []string
+	probeURL     string
+	confContent  string
+	envSegs      []string // v0.14.1：{env} 段记录（断言 prod 恒 prod）
 }
 
 func (f *fakeDeployer) RenameContainer(_ context.Context, _ uint, _, _ string) error { return nil }
@@ -46,13 +53,30 @@ func (f *fakeDeployer) WaitComposeHealthy(_ context.Context, _ uint, name string
 	}
 	return nil
 }
-func (f *fakeDeployer) DeployNginxConf(_ context.Context, _ uint, proj, _ string) (string, error) {
+func (f *fakeDeployer) DeployNginxConf(_ context.Context, _ uint, proj, content string) (string, error) {
+	f.confContent = content
 	f.confProjs = append(f.confProjs, proj)
 	if f.confErr != nil {
 		return "nginx -t failed", f.confErr
 	}
 	return "reload ok", nil
 }
+func (f *fakeDeployer) RunCommandOn(_ context.Context, _ uint, _ string, stdin string, _ time.Duration) (string, error) {
+	if stdin == "" {
+		if f.probeURL != "" {
+			return f.probeURL, nil
+		}
+		return "https://demo.example.test/health", nil
+	}
+	f.probeScripts = append(f.probeScripts, stdin)
+	if f.probeOutput != "" || f.probeErr != nil {
+		return f.probeOutput, f.probeErr
+	}
+	_, gen, _ := strings.Cut(stdin, "GEN='")
+	gen, _, _ = strings.Cut(gen, "'")
+	return "custos-route-verified " + gen, nil
+}
+
 func (f *fakeDeployer) DestroyCompose(_ context.Context, _ uint, name string) (string, error) {
 	f.destroyed = append(f.destroyed, name)
 	return "down ok", nil
@@ -69,9 +93,17 @@ func (f *fakeRenderer) FullConf(_ context.Context, _ uint, activeColor string) (
 	return "# conf " + activeColor, nil
 }
 
+func (f *fakeRenderer) CandidateConf(ctx context.Context, id uint, color, prod, _ string) (routeprobe.Config, error) {
+	text, err := f.FullConf(ctx, id, color)
+	return routeprobe.Config{Project: "demo", Content: text, Key: "test", Generation: "test-generation", Prod: prod}, err
+}
+
 func setupBG(t *testing.T) (*Service, *fakeDeployer, *fakeRenderer) {
 	t.Helper()
 	db := testDB(t)
+	if err := db.Create(&targetTbl{ProjectID: 1, EnvType: "prod", ServerID: 1, Runtime: "compose"}).Error; err != nil {
+		t.Fatal(err)
+	}
 	svc := NewService(db, nil, nil, nil, realReader(db), nil, nil)
 	d := &fakeDeployer{}
 	r := &fakeRenderer{}
@@ -165,7 +197,7 @@ func TestBlueGreenAlternatesAndDestroysOld(t *testing.T) {
 
 func TestBlueGreenHealthGateFailure(t *testing.T) {
 	svc, d, _ := setupBG(t)
-	svc.db.Save(&BGState{ProjectID: 1, ActiveColor: ColorBlue})
+	svc.db.Save(&BGState{ProjectID: 1, ActiveColor: ColorBlue, ActiveContainer: "demo-prod-blue-server-1"})
 	d.waitErr = map[string]error{"demo-prod-green": errors.New("unhealthy")}
 	ctx := context.Background()
 
@@ -192,7 +224,7 @@ func TestBlueGreenHealthGateFailure(t *testing.T) {
 
 func TestBlueGreenStateSaveFailureKeepsNewDomain(t *testing.T) {
 	svc, d, _ := setupBG(t)
-	svc.db.Save(&BGState{ProjectID: 1, ActiveColor: ColorBlue})
+	svc.db.Save(&BGState{ProjectID: 1, ActiveColor: ColorBlue, ActiveContainer: "demo-prod-blue-server-1"})
 	// 注入落库失败：更新回调里报错（表结构不动，语义只针对本次 Save）
 	svc.db.Callback().Update().Before("gorm:update").Register("test-inject-fail", func(tx *gorm.DB) {
 		if tx.Statement.Table == "blue_green_states" {
@@ -216,11 +248,11 @@ func TestBlueGreenStateSaveFailureKeepsNewDomain(t *testing.T) {
 	}
 }
 
-// ---- conf 切换失败（nginx -t 不过）：线上零影响，销毁新域 ----
+// 远端调用的错误不足以证明未切流，保留两侧直到核对完毕。
 
-func TestBlueGreenConfFailureNoImpact(t *testing.T) {
+func TestBlueGreenConfFailurePreservesBothDomains(t *testing.T) {
 	svc, d, _ := setupBG(t)
-	svc.db.Save(&BGState{ProjectID: 1, ActiveColor: ColorBlue})
+	svc.db.Save(&BGState{ProjectID: 1, ActiveColor: ColorBlue, ActiveContainer: "demo-prod-blue-server-1"})
 	d.confErr = errors.New("nginx -t failed")
 	ctx := context.Background()
 
@@ -235,7 +267,7 @@ func TestBlueGreenConfFailureNoImpact(t *testing.T) {
 	if c := svc.ActiveColor(ctx, 1); c != ColorBlue {
 		t.Errorf("活跃色不应变化, got %q", c)
 	}
-	if len(d.destroyed) != 1 || d.destroyed[0] != "demo-prod-green" {
-		t.Errorf("新域应回收, got %v", d.destroyed)
+	if len(d.destroyed) != 0 || !strings.Contains(rel.Output, "待核对") {
+		t.Errorf("不能确认实际入口时应保留两侧, got %v %s", d.destroyed, rel.Output)
 	}
 }

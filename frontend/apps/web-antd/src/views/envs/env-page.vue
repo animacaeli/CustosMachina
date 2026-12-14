@@ -1,19 +1,18 @@
 <script lang="ts" setup>
 import type { EnvStatus, Project } from '#/api/projects';
 
-import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
+import { useRoute, useRouter } from 'vue-router';
+
+import { useAccess } from '@vben/access';
 
 import { message } from 'ant-design-vue';
 
 import { getBuildsApi } from '#/api/ci';
-import {
-  createProjectApi,
-  deleteProjectApi,
-  getProjectsApi,
-  updateProjectApi,
-} from '#/api/projects';
+import { deleteProjectApi, getProjectsApi } from '#/api/projects';
 import ProjectFollowStar from '#/components/project-follow-star.vue';
 
+import ProjectForm from '../projects/project-form.vue';
 import BuildDrawer from './build-drawer.vue';
 import PolicyDrawer from './policy-drawer.vue';
 import ProjectDetailDrawer from './project-detail-drawer.vue';
@@ -58,6 +57,13 @@ const actionLabel: Record<string, string> = {
 const loading = ref(false);
 const projects = ref<Project[]>([]);
 const keyword = ref('');
+const route = useRoute();
+const router = useRouter();
+const projectFilter = computed(() => route.query.project);
+function clearProjectFilter() {
+  const { project: _project, ...query } = route.query;
+  void router.replace({ query });
+}
 
 // 当前环境（prod/canary/test）在该项目的运行概览；无记录返回空对象（模板安全取值）
 function envStat(record: Project): Partial<EnvStatus> {
@@ -69,8 +75,11 @@ const filtered = computed(() => {
   const ordered = projects.value.toSorted(
     (a, b) => Number(!!b.following) - Number(!!a.following),
   );
-  if (!kw) return ordered;
-  return ordered.filter(
+  const scoped = projectFilter.value
+    ? ordered.filter((p) => String(p.id) === projectFilter.value)
+    : ordered;
+  if (!kw) return scoped;
+  return scoped.filter(
     (p) =>
       p.name.toLowerCase().includes(kw) ||
       p.repoPath.toLowerCase().includes(kw),
@@ -133,73 +142,24 @@ function open(
   openDrawer.value = which;
 }
 
-// ---- 新增 / 编辑（基础信息） ----
+const { hasAccessByRoles } = useAccess();
+const canManage = computed(() => hasAccessByRoles(['admin', 'superadmin']));
 const formOpen = ref(false);
-const editingId = ref<null | number>(null);
-const form = reactive({
-  defaultBranch: 'main',
-  name: '',
-  provider: 'gitea' as 'gitea' | 'gitee',
-  remark: '',
-  repoPath: '',
-  repoUrl: '',
-});
+const editing = ref<Project>();
 
-// 模板内多行三元/数组在 vue-tsc 新版模板表达式解析下报 TS1005——收进 computed
-const providerOptions = [
-  { label: 'gitea', value: 'gitea' },
-  { label: 'gitee', value: 'gitee' },
-];
-const repoUrlPlaceholder = computed(() =>
-  form.provider === 'gitee'
-    ? 'https://gitee.com/org/repo'
-    : 'https://gitea.internal/org/repo',
-);
-
-function openCreate() {
-  editingId.value = null;
-  Object.assign(form, {
-    name: '',
-    repoUrl: '',
-    repoPath: '',
-    provider: 'gitea',
-    defaultBranch: 'main',
-    remark: '',
-  });
+function openForm(project?: Project) {
+  editing.value = project;
   formOpen.value = true;
 }
 
-function openEdit(p: Project) {
-  editingId.value = p.id;
-  Object.assign(form, {
-    name: p.name,
-    repoUrl: p.repoUrl,
-    repoPath: p.repoPath,
-    provider: p.provider || 'gitea',
-    defaultBranch: p.defaultBranch,
-    remark: p.remark ?? '',
-  });
-  formOpen.value = true;
-}
-
-async function submitForm() {
-  if (!form.name || !form.repoUrl || !form.repoPath) {
-    message.warning('请填写项目名、仓库地址与仓库路径');
-    return;
-  }
-  if (editingId.value) {
-    await updateProjectApi(editingId.value, { ...form });
-    message.success('已更新（其余配置见"详情"）');
-  } else {
-    const created = await createProjectApi({ ...form });
-    message.success('创建成功，请在详情里完成部署目标与通知配置');
-    formOpen.value = false;
-    await load();
-    currentId.value = created.id;
-    openDrawer.value = 'detail';
-    return;
-  }
+async function onSaved(createdId?: number) {
   formOpen.value = false;
+  if (createdId) {
+    if (projectFilter.value) clearProjectFilter();
+    keyword.value = '';
+    currentId.value = createdId;
+    openDrawer.value = 'detail';
+  }
   await load();
 }
 
@@ -221,26 +181,36 @@ async function onDelete(p: Project) {
       </template>
       <template #extra>
         <div class="flex items-center gap-2">
+          <a-button
+            v-if="projectFilter"
+            size="small"
+            @click="clearProjectFilter"
+          >
+            显示全部项目
+          </a-button>
           <a-input-search
             v-model:value="keyword"
             placeholder="搜索项目名 / 仓库路径"
             allow-clear
             style="width: 240px"
           />
-          <a-button type="primary" @click="openCreate">新增项目</a-button>
+          <a-button v-if="canManage" type="primary" @click="openForm()">
+            新增项目
+          </a-button>
         </div>
       </template>
       <a-table
         :columns="[
           { title: '项目', key: 'name' },
-          { title: '备注', key: 'remark', width: 220 },
-          { title: '当前版本', key: 'lastTag', width: 150 },
+          { title: '备注', key: 'remark', width: 148, ellipsis: true },
+          { title: '最近尝试', key: 'lastTag', width: 150 },
           { title: '状态', key: 'lastStatus', width: 100 },
           { title: '上次发布', key: 'lastAt', width: 160 },
           { title: '环境操作', key: 'envActions', width: 230 },
           { title: '管理', key: 'manage', width: 170 },
         ]"
         :data-source="filtered"
+        :scroll="{ x: 1190 }"
         :loading="loading"
         :pagination="false"
         row-key="id"
@@ -254,9 +224,9 @@ async function onDelete(p: Project) {
                 :project-id="record.id"
                 @change="(following) => (record.following = following)"
               />
-              {{ record.name }}
+              <span class="min-w-0 break-all">{{ record.name }}</span>
             </div>
-            <div class="text-muted-foreground text-xs">
+            <div class="text-muted-foreground break-all text-xs">
               {{ record.repoPath }}
             </div>
           </template>
@@ -271,17 +241,21 @@ async function onDelete(p: Project) {
           <template v-else-if="column.key === 'lastTag'">
             <span v-if="envStat(record).lastTag">
               {{ envStat(record).lastTag }}
-              <a-tag
-                v-if="envStat(record).activeColor"
-                :color="
-                  envStat(record).activeColor === 'blue' ? 'blue' : 'green'
-                "
-                class="ml-1"
-              >
-                {{ envStat(record).activeColor }}
-              </a-tag>
             </span>
             <span v-else class="text-muted-foreground text-xs">未发布</span>
+            <div
+              v-if="env !== 'test' && record.routePending"
+              class="text-xs text-amber-600"
+            >
+              路由待核对
+            </div>
+            <div
+              v-else-if="env === 'prod' && envStat(record).activeColor"
+              class="text-muted-foreground text-xs"
+            >
+              活跃记录 {{ envStat(record).activeTag || '版本待核对' }} ·
+              {{ envStat(record).activeColor }}
+            </div>
           </template>
           <template v-else-if="column.key === 'lastStatus'">
             <a-badge
@@ -337,10 +311,16 @@ async function onDelete(p: Project) {
             <a-button size="small" type="link" @click="open('detail', record)">
               详情
             </a-button>
-            <a-button size="small" type="link" @click="openEdit(record)">
+            <a-button
+              v-if="canManage"
+              size="small"
+              type="link"
+              @click="openForm(record)"
+            >
               编辑
             </a-button>
             <a-popconfirm
+              v-if="canManage"
               title="删除项目会同时删除其部署目标配置，确认？"
               @confirm="onDelete(record)"
             >
@@ -368,10 +348,13 @@ async function onDelete(p: Project) {
       @close="openDrawer = ''"
     />
     <ReleaseDrawer
+      v-if="openDrawer === 'release' && currentProject"
+      :key="`${env}-${currentProject.id}`"
       :env="env"
-      :open="openDrawer === 'release'"
-      :project-id="currentId"
+      :project-id="currentProject.id"
+      :project-name="currentProject.name"
       @close="openDrawer = ''"
+      @changed="load"
     />
     <PolicyDrawer
       v-if="env === 'canary'"
@@ -386,50 +369,11 @@ async function onDelete(p: Project) {
       @close="openDrawer = ''"
     />
 
-    <a-modal
-      v-model:open="formOpen"
-      :title="editingId ? '编辑项目' : '新增项目'"
-      @ok="submitForm"
-    >
-      <a-form layout="vertical" style="padding-top: 0.5rem">
-        <a-form-item label="项目名" required>
-          <a-input v-model:value="form.name" placeholder="如 custos-machina" />
-        </a-form-item>
-        <a-form-item
-          label="Git 托管"
-          extra="决定 CI 引擎：gitea → gitea Actions；gitee → Jenkins"
-        >
-          <a-radio-group
-            v-model:value="form.provider"
-            :options="providerOptions"
-            option-type="button"
-          />
-        </a-form-item>
-        <a-form-item label="仓库地址" required>
-          <a-input
-            v-model:value="form.repoUrl"
-            :placeholder="repoUrlPlaceholder"
-          />
-        </a-form-item>
-        <a-form-item
-          label="仓库路径"
-          required
-          extra="org/repo，调 git 托管 API 用"
-        >
-          <a-input v-model:value="form.repoPath" placeholder="org/repo" />
-        </a-form-item>
-        <a-form-item label="默认分支">
-          <a-input v-model:value="form.defaultBranch" />
-        </a-form-item>
-        <a-form-item label="备注" extra="用途 / 负责人等，纯展示">
-          <a-textarea
-            v-model:value="form.remark"
-            :maxlength="255"
-            :rows="2"
-            show-count
-          />
-        </a-form-item>
-      </a-form>
-    </a-modal>
+    <ProjectForm
+      v-if="formOpen"
+      :project="editing"
+      @close="formOpen = false"
+      @saved="onSaved"
+    />
   </div>
 </template>

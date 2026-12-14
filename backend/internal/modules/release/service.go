@@ -14,6 +14,7 @@ import (
 	"github.com/custos-machina/backend/internal/modules/notify"
 	"github.com/custos-machina/backend/internal/modules/projects"
 	"github.com/custos-machina/backend/internal/pkg/crypto"
+	"github.com/custos-machina/backend/internal/pkg/projlock"
 	"github.com/custos-machina/backend/internal/pkg/strx"
 )
 
@@ -39,11 +40,6 @@ type registryCred struct {
 	HasCred  bool
 }
 
-// registryFor 取项目绑定的 registry 凭据（解密；未绑定或无凭据返回 HasCred=false）。
-
-// 密文字段绑定（GCM AAD）
-// registries.credential 经 crypto.AADRegistryCredential 共享（ci 写 release 读）
-
 // PromotedContainer 当前稳态容器名（空=未转正；UI 转正按钮显隐依据）。
 func (s *Service) PromotedContainer(ctx context.Context, projectID uint) string {
 	var st BGState
@@ -53,10 +49,14 @@ func (s *Service) PromotedContainer(ctx context.Context, projectID uint) string 
 	return st.PromotedContainer
 }
 
-// Promote 转正（2026-11-08 命名统一）：活跃色容器 rename 为稳态名 <proj>-prod-1
-// → 重渲染 conf（upstream 恒定名）→ reload → 状态落库。不进发布关键路径：
-// 失败最坏只影响名字（rename 后 conf 未 reload 时 nginx 按缓存 IP 继续转发，流量无损）。
+// Promote 转正与发布、灰度策略共用项目锁，重命名前先持久化现场。
 func (s *Service) Promote(ctx context.Context, projectID uint, operator string) error {
+	unlock := projlock.Lock(projectID)
+	defer unlock()
+	db := s.db.WithContext(ctx)
+	if err := projlock.Check(db, projectID); err != nil {
+		return err
+	}
 	var st BGState
 	if err := s.db.WithContext(ctx).First(&st, projectID).Error; err != nil {
 		return errors.New("项目未启用蓝绿（无活跃色记录）")
@@ -71,102 +71,82 @@ func (s *Service) Promote(ctx context.Context, projectID uint, operator string) 
 	}
 	norm := strx.NormalizeName(p.Name)
 	steady := norm + "-prod-1"
-	if st.PromotedContainer == "" {
-		// 首次转正：rename + 落库（幂等锚点=落库后再写 conf——中途失败重试走下方补 conf 路径）
-		if st.ActiveContainer == "" {
-			return errors.New("活跃容器名未记录（旧版本部署的项目，请重新发布一次后再转正）")
-		}
-		if err := s.res.RenameContainer(ctx, target.ServerID, st.ActiveContainer, steady); err != nil {
-			return err
-		}
-		if err := s.db.WithContext(ctx).Model(&BGState{}).Where("project_id = ?", projectID).
-			Updates(map[string]any{"promoted_container": steady, "active_container": steady, "updated_at": time.Now()}).Error; err != nil {
-			return err
-		}
+	if _, err := s.CheckedActiveColor(ctx, projectID); err != nil {
+		return err
 	}
-	// conf 重渲染（PromotedContainer 落库后 FullConf 自动用稳态名）+ 写入 reload。
-	// 已转正时重入此函数 = 上次 conf 失败的修复重试（rename 已完成，只补 conf）
-	conf, err := s.canary.FullConf(ctx, projectID, st.ActiveColor)
+	if st.PromotedContainer != "" {
+		return errors.New("该项目已转正")
+	}
+	if st.ActiveContainer == "" || s.canary == nil || target.Runtime == "k3s" {
+		return errors.New("缺少可核对的 Compose 活跃入口，无法转正")
+	}
+	conf, err := s.canary.CandidateConf(ctx, projectID, st.ActiveColor, steady, "")
 	if err != nil {
-		return fmt.Errorf("conf 渲染失败（rename 已完成，可重试转正修复）: %w", err)
+		return err
 	}
-	if _, err := s.res.DeployNginxConf(ctx, target.ServerID, p.Name, conf); err != nil {
-		return fmt.Errorf("conf 写入失败（rename 已完成，可重试转正修复）: %w", err)
+	activate, err := conf.Prepare(ctx, s.res, target.ServerID, norm)
+	if err != nil {
+		return err
 	}
-	s.notifyRelease(ctx, p, &Release{Status: ReleaseSuccess, EnvType: "prod", Tag: "promote:" + steady, ReleaseBy: operator})
+	change := projlock.Pending{ProjectID: projectID, ServerID: target.ServerID, ReleaseID: st.ActiveReleaseID,
+		Operation: "promote", Phase: "rename", Previous: st.ActiveContainer, Candidate: steady, Operator: operator}
+	if err := db.Create(&change).Error; err != nil {
+		return err
+	}
+	if err := s.res.RenameContainer(ctx, target.ServerID, st.ActiveContainer, steady); err != nil {
+		return fmt.Errorf("容器重命名结果待核对: %w", err)
+	}
+	result := db.Model(&change).Where("phase = ?", "rename").Update("phase", "nginx")
+	if result.Error != nil || result.RowsAffected != 1 {
+		return errors.New("容器已重命名，未能记录阶段，请核对实际入口")
+	}
+	if _, err := activate(ctx); err != nil {
+		return fmt.Errorf("转正入口待核对: %w", err)
+	}
+	st.PromotedContainer, st.ActiveContainer = steady, steady
+	if err := change.Complete(db, func(tx *gorm.DB) error { return tx.Save(&st).Error }); err != nil {
+		return fmt.Errorf("转正记录写入失败，入口待核对: %w", err)
+	}
+	s.notifyRelease(ctx, p, &Release{ProjectID: projectID, Status: ReleaseSuccess, EnvType: "prod", Tag: "promote:" + steady, ReleaseBy: operator})
 	return nil
 }
 
-// recordActiveContainer 记录活跃域入口容器名（占位符形态=渲染返回值；
-// 存量 compose 渲染返回空 → 按旧规则 <域>-server-1 推断，两代命名可共存）。
-func (s *Service) recordActiveContainer(ctx context.Context, projectID uint, domain, container string) {
-	if container == "" {
-		container = domain + "-server-1"
-	}
-	// 新版本部署 = 回到未转正态：必须同时清 promoted_container——
-	// 否则后续 conf 渲染优先读旧稳态名（即将销毁的上一版容器），切流指向死容器
-	s.db.WithContext(ctx).Exec(
-		"UPDATE blue_green_states SET active_container = ?, promoted_container = '', updated_at = ? WHERE project_id = ?",
-		container, time.Now(), projectID)
-}
-
-// recordCanaryDomain 记录/更新当前 canary 域（返回旧域供清理；首次部署旧值为空）。
-func (s *Service) recordCanaryDomain(ctx context.Context, projectID uint, domain, container string) (oldDomain string) {
-	var st CanaryState
-	if err := s.db.WithContext(ctx).First(&st, projectID).Error; err == nil {
-		oldDomain = st.Domain
-	}
-	if container == "" {
-		container = domain + "-server-1"
-	}
-	s.db.WithContext(ctx).Save(&CanaryState{
-		ProjectID: projectID, Domain: domain, Container: container, UpdatedAt: time.Now(),
-	})
-	return oldDomain
-}
-
-// imageFor 正式/灰度镜像全名：registry/<proj>:<tag>（2026-11-08 命名统一，
-// 占位符 compose 的 image 由平台统一填充；未绑 registry 或 tag 空返回空——
-// 无占位符的存量 compose 原文部署不受影响）。
-func (s *Service) imageFor(ctx context.Context, projectID uint, tag string) string {
-	if tag == "" {
+// 镜像名和登录凭据必须来自同一次绑定查询。匿名仓库仍提供镜像地址。
+func (rc *registryCred) imageFor(name, tag string) string {
+	if rc == nil || rc.Address == "" || name == "" || tag == "" {
 		return ""
 	}
-	rc, err := s.registryFor(ctx, projectID)
-	if err != nil || rc == nil || rc.Address == "" {
-		return ""
-	}
-	var name string
-	s.db.WithContext(ctx).Table("projects").Select("name").Where("id = ?", projectID).Scan(&name)
-	if name == "" {
-		return ""
-	}
-	// address 允许 host/namespace 形态（TCR 个人版 namespace 层）：
-	// 镜像前缀=完整 address；docker login 用 host 段（registryFor 内已拆）
 	return strings.TrimRight(rc.Address, "/") + "/" + strx.NormalizeName(name) + ":" + tag
 }
 
 func (s *Service) registryFor(ctx context.Context, projectID uint) (*registryCred, error) {
 	var row struct {
-		RAddress    string
-		RCredential string
+		RegistryID *uint
+		Address    string
+		Credential string
 	}
 	if err := s.db.WithContext(ctx).Table("projects").
-		Select("registries.address, registries.credential").
-		Joins("LEFT JOIN registries ON registries.id = projects.registry_id").
+		Select("projects.registry_id, registries.address, registries.credential").
+		Joins("LEFT JOIN registries ON registries.id = projects.registry_id AND registries.deleted_at IS NULL").
 		Where("projects.id = ?", projectID).
-		First(&row).Error; err != nil {
-		return &registryCred{}, nil // 未绑定
+		Take(&row).Error; err != nil {
+		return nil, fmt.Errorf("查询项目镜像仓库失败: %w", err)
 	}
-	if row.RAddress == "" || row.RCredential == "" {
+	if row.RegistryID == nil || *row.RegistryID == 0 {
 		return &registryCred{}, nil
 	}
+	if row.Address == "" {
+		return nil, errors.New("绑定的镜像仓库不可用，请核对仓库设置")
+	}
+	if row.Credential == "" {
+		return &registryCred{Address: row.Address}, nil
+	}
 	// 解密 "username:password"
-	dec, err := s.decryptRegistryCred(row.RCredential)
+	dec, err := s.decryptRegistryCred(row.Credential)
 	if err != nil {
 		return nil, fmt.Errorf("registry 凭据解密失败: %w", err)
 	}
-	return &registryCred{Address: row.RAddress, Username: dec[0], Password: dec[1], HasCred: true}, nil
+	return &registryCred{Address: row.Address, Username: dec[0], Password: dec[1], HasCred: true}, nil
 }
 
 func (s *Service) decryptRegistryCred(enc string) ([]string, error) {
@@ -236,12 +216,32 @@ func (s *Service) envTarget(ctx context.Context, projectID uint, env string) (*E
 
 // ---- 发布 ----
 
+// ReleaseTarget 是操作者确认时看到的目标。旧客户端和历史回滚不传此字段。
+type ReleaseTarget struct {
+	Runtime   string `json:"runtime"`
+	ServerID  uint   `json:"serverId"`
+	ClusterID uint   `json:"clusterId"`
+}
+
 type ReleaseInput struct {
-	ProjectID uint   `json:"projectId" binding:"required"`
-	EnvType   string `json:"envType" binding:"required,oneof=prod canary test"`
-	Tag       string `json:"tag" binding:"required,max=128"`
+	ExpectedTarget *ReleaseTarget `json:"expectedTarget,omitempty"`
+	ProjectID      uint           `json:"projectId" binding:"required"`
+	EnvType        string         `json:"envType" binding:"required,oneof=prod canary test"`
+	Tag            string         `json:"tag" binding:"required,max=128"`
 	// drainSecs 蓝绿 drain 窗口（默认 30s，5~600；长连接多的业务调大）
 	DrainSecs int `json:"drainSecs" binding:"omitempty,min=5,max=600"`
+}
+
+// 接收请求与获取项目锁之间可能发生目标变更。
+func (s *Service) recheckTarget(ctx context.Context, in ReleaseInput, accepted *EnvTargetRow) error {
+	current, err := s.envTarget(ctx, in.ProjectID, in.EnvType)
+	if err != nil {
+		return err
+	}
+	if current.Runtime != accepted.Runtime || current.ServerID != accepted.ServerID || current.ClusterID != accepted.ClusterID {
+		return errors.New("排队期间部署目标已变更，请重新核对")
+	}
+	return nil
 }
 
 // Execute 校验"已通过 CI"→ 取 compose 文件 → 部署 → 落发布历史 + 通知。
@@ -271,6 +271,15 @@ func (s *Service) Execute(ctx context.Context, in ReleaseInput, operator string,
 	if err != nil {
 		return nil, err
 	}
+	if expected := in.ExpectedTarget; expected != nil &&
+		(expected.Runtime != target.Runtime || expected.ServerID != target.ServerID || expected.ClusterID != target.ClusterID) {
+		return nil, errors.New("部署目标已变更，请重新打开发布面板核对")
+	}
+	if in.EnvType == "prod" || in.EnvType == "canary" {
+		if err := projlock.Check(s.db.WithContext(ctx), in.ProjectID); err != nil {
+			return nil, err
+		}
+	}
 	// P8-M3.2 双轨载体：k3s 目标走 K8s API 分流（零 SSH），compose 原路径不变
 	if target.Runtime == "k3s" {
 		return s.executeK3s(ctx, in, p, target, operator, rollbackOf)
@@ -294,9 +303,19 @@ func (s *Service) Execute(ctx context.Context, in ReleaseInput, operator string,
 	// 正式环境走蓝绿链路（第四阶段 M2，任务化）：双隔离域 + 健康门禁 + 整份 conf
 	// 切换；立即返回 running 记录，后台执行、阶段日志轮询可见
 	if in.EnvType == "prod" {
-		return s.startBlueGreen(ctx, p, target, in, operator, yamlContent, reg)
+		return s.startBlueGreen(ctx, p, target, in, operator, yamlContent, reg, rollbackOf...)
 	}
 
+	if in.EnvType == "canary" {
+		unlock := projlock.Lock(in.ProjectID)
+		defer unlock()
+		if err := s.recheckTarget(ctx, in, target); err != nil {
+			return nil, err
+		}
+		if err := projlock.Check(s.db.WithContext(ctx), in.ProjectID); err != nil {
+			return nil, err
+		}
+	}
 	if reg != nil && reg.HasCred {
 		if err := s.res.RegistryLogin(ctx, target.ServerID, strings.SplitN(reg.Address, "/", 2)[0], reg.Username, reg.Password); err != nil {
 			return nil, fmt.Errorf("目标机 registry 登录失败: %w", err)
@@ -307,48 +326,29 @@ func (s *Service) Execute(ctx context.Context, in ReleaseInput, operator string,
 	rel := Release{
 		ProjectID: in.ProjectID, EnvType: in.EnvType, Tag: in.Tag,
 		ServerID: target.ServerID, Runtime: "compose",
-		ReleaseBy: operator, Status: ReleaseFailed,
+		ReleaseBy: operator, Status: ReleaseRunning,
 		RollbackOf: rollbackOfRef(rollbackOf),
 	}
-	deployName := fmt.Sprintf("%s-%s", strx.NormalizeName(p.Name), in.EnvType)
-	if in.EnvType == "canary" {
-		// 2026-11-08 命名统一：灰度域版本化 <proj>-canary-<yyyymmdd-缩写>（域=tag），
-		// 容器名随域携带版本；新灰度部署后自动销毁上一版本旧域（流量不冲突）
-		deployName = strx.NormalizeName(p.Name) + "-" + strx.NormalizeName(in.Tag)
-	}
-
 	startedAt := time.Now()
-	// {env} 挂载段（v0.14.1）：prod→prod；canary 引用 prod 配置同源
-	envSeg := "prod"
-	out, _, container, err := s.res.DeployComposeToImageEnv(ctx, target.ServerID, deployName, yamlContent,
-		s.imageFor(ctx, in.ProjectID, in.Tag), envSeg)
+	if err := s.db.WithContext(ctx).Create(&rel).Error; err != nil {
+		return nil, err
+	}
+	image := reg.imageFor(p.Name, in.Tag)
+	if in.EnvType == "canary" {
+		rel.Output, err = s.deployCanary(ctx, p, &rel, yamlContent, image)
+	} else {
+		name := fmt.Sprintf("%s-%s", strx.NormalizeName(p.Name), in.EnvType)
+		rel.Output, _, _, err = s.res.DeployComposeToImageEnv(ctx, target.ServerID, name, yamlContent, image, "prod")
+	}
 	rel.DurationSecs = int(time.Since(startedAt).Seconds())
-	rel.Output = truncate(out, 8000)
 	if err == nil {
 		rel.Status = ReleaseSuccess
-		if in.EnvType == "canary" {
-			if old := s.recordCanaryDomain(ctx, in.ProjectID, deployName, container); old != "" && old != deployName {
-				if dOut, dErr := s.res.DestroyCompose(ctx, target.ServerID, old); dErr != nil {
-					rel.Output += fmt.Sprintf("\n[warn] 旧灰度域 %s 清理失败（可手动清理）: %v\n%s", old, dErr, dOut)
-				} else {
-					rel.Output += fmt.Sprintf("\n已清理上一版本灰度域 %s", old)
-				}
-			}
-			// 版本化灰度域：容器名随域变化，部署后必须重写 conf（upstream 指向新城容器），
-			// 失败告警不阻断（容器已健康，conf 旧值指向旧域会被上面的清理移除——残留断流风险，提示手动修复）
-			conf, cErr := s.canary.FullConf(ctx, in.ProjectID, s.ActiveColor(ctx, in.ProjectID))
-			if cErr != nil {
-				rel.Output += fmt.Sprintf("\n[warn] 灰度 conf 渲染失败（分流暂不可用）: %v", cErr)
-			} else if _, wErr := s.res.DeployNginxConf(ctx, target.ServerID, p.Name, conf); wErr != nil {
-				rel.Output += fmt.Sprintf("\n[warn] 灰度 conf 写入失败（分流暂不可用，可重发灰度或手动修复）: %v", wErr)
-			} else {
-				rel.Output += "\n已更新灰度 conf（upstream 指向新版本域）"
-			}
-		}
 	} else {
-		rel.Output = rel.Output + "\n" + err.Error()
+		rel.Status = ReleaseFailed
+		rel.Output = truncate(rel.Output, 6000) + "\n" + err.Error()
 	}
-	if err := s.db.WithContext(ctx).Create(&rel).Error; err != nil {
+	rel.Output = truncate(rel.Output, 8000)
+	if err := s.db.WithContext(ctx).Save(&rel).Error; err != nil {
 		return nil, err
 	}
 	s.notifyRelease(ctx, p, &rel)

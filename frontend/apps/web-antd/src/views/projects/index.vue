@@ -4,10 +4,29 @@ import type { EnvStatus, Project } from '#/api/projects';
 import { computed, onMounted, ref } from 'vue';
 import { useRouter } from 'vue-router';
 
+import { useAccess } from '@vben/access';
+
 import { getProjectsApi } from '#/api/projects';
 import ProjectFollowStar from '#/components/project-follow-star.vue';
 
+import ProjectDetailDrawer from '../envs/project-detail-drawer.vue';
+import ProjectForm from './project-form.vue';
+
 defineOptions({ name: 'ProjectsOverview' });
+const { hasAccessByRoles } = useAccess();
+const canManage = computed(() => hasAccessByRoles(['admin', 'superadmin']));
+
+const formOpen = ref(false);
+const detailOpen = ref(false);
+const currentId = ref<number>();
+
+async function onCreated(createdId?: number) {
+  formOpen.value = false;
+  keyword.value = '';
+  currentId.value = createdId;
+  detailOpen.value = !!createdId;
+  await load();
+}
 
 const router = useRouter();
 
@@ -48,7 +67,7 @@ function stat(p: Project, env: 'canary' | 'prod' | 'test'): EnvStatus | null {
 const statusText: Record<string, string> = {
   failed: '失败',
   running: '进行中',
-  success: '正常',
+  success: '成功',
   timeout: '超时',
 };
 const statusBadge: Record<string, string> = {
@@ -58,8 +77,8 @@ const statusBadge: Record<string, string> = {
   timeout: 'warning',
 };
 
-function goEnv(env: 'canary' | 'prod' | 'test') {
-  router.push(`/envs/${env}`);
+function goEnv(env: 'canary' | 'prod' | 'test', project: number) {
+  router.push({ path: `/envs/${env}`, query: { project } });
 }
 </script>
 
@@ -69,26 +88,32 @@ function goEnv(env: 'canary' | 'prod' | 'test') {
       <template #title>
         <span class="text-base">项目总览</span>
         <span class="text-muted-foreground ml-2 text-xs font-normal">
-          以项目为中心横看三环境；进入各环境页执行构建 / 发布 / 灰度
+          展示各环境最近一次发布尝试，点击项目名查看详情
         </span>
       </template>
       <template #extra>
-        <a-input-search
-          v-model:value="keyword"
-          placeholder="搜索项目 / 仓库"
-          style="width: 240px"
-        />
+        <a-space wrap>
+          <a-input-search
+            v-model:value="keyword"
+            placeholder="搜索项目 / 仓库"
+            style="width: 240px"
+          />
+          <a-button v-if="canManage" type="primary" @click="formOpen = true">
+            新增项目
+          </a-button>
+        </a-space>
       </template>
       <a-table
         :columns="[
           { title: '项目', key: 'name' },
-          { title: '备注', key: 'remark', width: 220 },
+          { title: '备注', key: 'remark', width: 148 },
           { title: '正式', key: 'prod', width: 200 },
           { title: '灰度', key: 'canary', width: 180 },
           { title: '测试', key: 'test', width: 180 },
           { title: '操作', key: 'actions', width: 150 },
         ]"
         :data-source="filtered"
+        :scroll="{ x: 1110 }"
         :loading="loading"
         :pagination="false"
         row-key="id"
@@ -127,16 +152,6 @@ function goEnv(env: 'canary' | 'prod' | 'test') {
                   "
                   :text="statusText[stat(record, 'prod')!.lastStatus] ?? '—'"
                 />
-                <a-tag
-                  v-if="stat(record, 'prod')!.activeColor"
-                  :color="
-                    stat(record, 'prod')!.activeColor === 'blue'
-                      ? 'blue'
-                      : 'green'
-                  "
-                >
-                  {{ stat(record, 'prod')!.activeColor }}
-                </a-tag>
               </div>
               <div class="text-muted-foreground text-xs">
                 {{ stat(record, 'prod')!.lastTag }} ·
@@ -147,6 +162,16 @@ function goEnv(env: 'canary' | 'prod' | 'test') {
                       ).toLocaleString()
                     : ''
                 }}
+              </div>
+              <div v-if="record.routePending" class="text-xs text-amber-600">
+                路由待核对
+              </div>
+              <div
+                v-else-if="stat(record, 'prod')!.activeColor"
+                class="text-muted-foreground text-xs"
+              >
+                活跃记录 {{ stat(record, 'prod')!.activeTag || '版本待核对' }} ·
+                {{ stat(record, 'prod')!.activeColor }}
               </div>
             </template>
             <span v-else class="text-muted-foreground text-xs">未发布</span>
@@ -174,15 +199,29 @@ function goEnv(env: 'canary' | 'prod' | 'test') {
             <span v-else class="text-muted-foreground text-xs">未发布</span>
           </template>
           <template v-else-if="column.key === 'actions'">
-            <a-button size="small" type="link" @click="goEnv('prod')">
+            <a-button
+              size="small"
+              type="link"
+              @click="goEnv('prod', record.id)"
+            >
               正式环境
             </a-button>
-            <a-button size="small" type="link" @click="goEnv('test')">
+            <a-button
+              size="small"
+              type="link"
+              @click="goEnv('test', record.id)"
+            >
               测试环境
             </a-button>
           </template>
         </template>
       </a-table>
     </a-card>
+    <ProjectForm v-if="formOpen" @close="formOpen = false" @saved="onCreated" />
+    <ProjectDetailDrawer
+      v-model:open="detailOpen"
+      :project-id="currentId"
+      @changed="load"
+    />
   </div>
 </template>

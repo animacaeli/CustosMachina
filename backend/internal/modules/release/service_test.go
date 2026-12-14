@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/custos-machina/backend/internal/modules/projects"
+	"github.com/custos-machina/backend/internal/pkg/projlock"
 	"github.com/custos-machina/backend/internal/pkg/strx"
 	"github.com/gin-gonic/gin"
 	"github.com/glebarez/sqlite"
@@ -28,7 +29,7 @@ func testDB(t *testing.T) *gorm.DB {
 	if sqlDB, err := db.DB(); err == nil {
 		sqlDB.SetMaxOpenConns(1)
 	}
-	if err := db.AutoMigrate(&Release{}, &BGState{}, &projectTbl{}, &targetTbl{}, &buildTbl{}); err != nil {
+	if err := db.AutoMigrate(&projlock.Pending{}, &Release{}, &BGState{}, &projectTbl{}, &targetTbl{}, &buildTbl{}); err != nil {
 		t.Fatalf("迁移失败: %v", err)
 	}
 	return db
@@ -59,6 +60,7 @@ type targetTbl struct {
 	ProjectID uint
 	EnvType   string
 	ServerID  uint
+	ClusterID uint
 	Runtime   string
 }
 

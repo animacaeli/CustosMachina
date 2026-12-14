@@ -19,6 +19,15 @@ func testDB(t *testing.T) *gorm.DB {
 	if err := db.AutoMigrate(&Project{}, &EnvTarget{}, &serverRow{}, &notifyGroupRow{}); err != nil {
 		t.Fatalf("迁移失败: %v", err)
 	}
+	for _, stmt := range []string{
+		"CREATE TABLE releases (id integer primary key,project_id integer,env_type text,tag text,status text,created_at datetime,deleted_at datetime)",
+		"CREATE TABLE blue_green_states (project_id integer primary key,active_color text,active_release_id integer)",
+		"CREATE TABLE pending_route_changes (project_id integer primary key)",
+	} {
+		if err := db.Exec(stmt).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
 	return db
 }
 
@@ -252,5 +261,34 @@ func TestValidateTaskProjectRejectsMissingBinding(t *testing.T) {
 	}
 	if err := ValidateTaskProject(t.Context(), db, &p.ID); err == nil {
 		t.Fatal("a task must not be bound to a missing project")
+	}
+}
+
+func TestGet_LatestFailure_PreservesActiveRelease(t *testing.T) {
+	db := testDB(t)
+	if err := db.Create(&Project{ID: 1, Name: "demo"}).Error; err != nil {
+		t.Fatal(err)
+	}
+	for _, stmt := range []string{
+		"INSERT INTO releases VALUES (1,1,'prod','v1','success',CURRENT_TIMESTAMP,NULL),(2,1,'prod','v2','failed',CURRENT_TIMESTAMP,NULL),(3,1,'prod','removed','success',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)",
+		"INSERT INTO blue_green_states VALUES (1,'blue',1)",
+		"INSERT INTO pending_route_changes VALUES (1)",
+	} {
+		if err := db.Exec(stmt).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	svc := NewService(db, nil)
+	p, _, err := svc.Get(t.Context(), 1)
+	if err != nil || len(p.Envs) != 1 || !p.RoutePending {
+		t.Fatalf("get: %+v, %v", p, err)
+	}
+	e := p.Envs[0]
+	if e.LastStatus != "failed" || e.LastTag != "v2" || e.ActiveTag != "v1" || e.ActiveColor != "blue" {
+		t.Fatalf("attempt and active release mixed: %+v", e)
+	}
+	list, err := svc.List(t.Context())
+	if err != nil || len(list) != 1 || len(list[0].Envs) != 1 || list[0].Envs[0].ActiveTag != "v1" || !list[0].RoutePending {
+		t.Fatalf("list: %+v, %v", list, err)
 	}
 }

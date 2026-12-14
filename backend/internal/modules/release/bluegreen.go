@@ -1,8 +1,4 @@
-// bluegreen.go 蓝绿发布（第四阶段 M2，docs/plan-phase4-runtime.md 第三节第 2 项）。
-// 流程：部署新颜色域 → 健康门禁（失败中止，线上零影响）→ 整份 conf 切换
-// （nginx -t 通过才 reload，失败自动还原备份）→ drain 窗口 → 销毁旧颜色域。
-// 隔离域命名 <proj>-prod-blue / <proj>-prod-green；非活跃色容器不存在时其域名
-// 不能出现在 conf（nginx -t 会失败），故 conf 只渲染活跃色 upstream。
+// Compose 蓝绿发布。候选只参与本次渲染，发出切流指令后不能凭通信错误判断流量归属。
 package release
 
 import (
@@ -19,6 +15,7 @@ import (
 	"github.com/custos-machina/backend/internal/pkg/jobs"
 	"github.com/custos-machina/backend/internal/pkg/logger"
 	"github.com/custos-machina/backend/internal/pkg/projlock"
+	"github.com/custos-machina/backend/internal/pkg/routeprobe"
 	"github.com/custos-machina/backend/internal/pkg/strx"
 )
 
@@ -61,7 +58,7 @@ type Deployer interface {
 	// v0.14.1：{env} 挂载段渲染版（蓝绿恒 prod；mock 实现转发旧方法即可）
 	DeployComposeToImageEnv(ctx context.Context, serverID uint, name, yamlContent, image, envSeg string) (string, string, string, error)
 	WaitComposeHealthy(ctx context.Context, serverID uint, name string, timeout time.Duration) error
-	DeployNginxConf(ctx context.Context, serverID uint, projName, content string) (string, error)
+	routeprobe.Remote
 	DestroyCompose(ctx context.Context, serverID uint, name string) (string, error)
 	RenameContainer(ctx context.Context, serverID uint, oldName, newName string) error
 	RegistryLogin(ctx context.Context, serverID uint, registryAddr, username, password string) error
@@ -71,13 +68,12 @@ type Deployer interface {
 // confRenderer 整份 nginx conf 单写者（*canary.Service 实现）。
 type ConfRenderer interface {
 	FullConf(ctx context.Context, projectID uint, activeColor string) (string, error)
+	CandidateConf(ctx context.Context, projectID uint, activeColor, prod, canary string) (routeprobe.Config, error)
 }
 
-// ActiveColor 实现 canary.ActiveColorGetter（canary 渲染 conf 时取活跃色）。
-// 无记录返回 ""（未启用蓝绿，单域存量模式）。查询错误也返回 ""：
-// 渲染侧宁可退回单域名（nginx -t 会拦截不存在的域名）也不能瞎猜颜色。
+// ActiveColor 仅供只读展示，路由写操作使用 CheckedActiveColor。
 func (s *Service) ActiveColor(ctx context.Context, projectID uint) string {
-	c, err := s.activeColorChecked(ctx, projectID)
+	c, err := s.CheckedActiveColor(ctx, projectID)
 	if err != nil {
 		logger.Warnf("[release] 查询项目 %d 蓝绿状态失败（按未启用处理）: %v", projectID, err)
 		return ""
@@ -85,9 +81,9 @@ func (s *Service) ActiveColor(ctx context.Context, projectID uint) string {
 	return c
 }
 
-// activeColorChecked 严格版：DB 错误显式报错（发布链路用，错判"首次"
+// CheckedActiveColor 严格版：DB 错误显式报错（发布链路用，错判"首次"
 // 会对正在承载流量的活跃域原地重建 = 停机）。
-func (s *Service) activeColorChecked(ctx context.Context, projectID uint) (string, error) {
+func (s *Service) CheckedActiveColor(ctx context.Context, projectID uint) (string, error) {
 	var st BGState
 	err := s.db.WithContext(ctx).First(&st, "project_id = ?", projectID).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -95,6 +91,15 @@ func (s *Service) activeColorChecked(ctx context.Context, projectID uint) (strin
 	}
 	if err != nil {
 		return "", fmt.Errorf("查询蓝绿状态失败: %w", err)
+	}
+	if st.ActiveColor != ColorBlue && st.ActiveColor != ColorGreen {
+		return "", errors.New("蓝绿状态异常，请核对实际入口")
+	}
+	if st.ActiveContainer == "" && st.PromotedContainer == "" {
+		return "", errors.New("历史蓝绿记录缺少活跃容器，请核对主机入口并补齐记录")
+	}
+	if i := strings.LastIndex(st.ActiveContainer, "-prod-"); i >= 0 && strings.HasPrefix(st.ActiveContainer[i:], "-prod-"+oppositeColor(st.ActiveColor)+"-") {
+		return "", errors.New("活跃容器与颜色记录不一致，请先核对实际入口")
 	}
 	return st.ActiveColor, nil
 }
@@ -138,61 +143,35 @@ func (s *Service) colorDomain(projName, color string) string {
 // startBlueGreen 蓝绿发布入口（任务化）：同步建一条 running 记录后立即返回，
 // 主链路后台执行、阶段日志增量刷库——前端轮询 GET /releases/:id 看进度，
 // 管理员关浏览器不影响执行（ctx 已 WithoutCancel）。
-func (s *Service) startBlueGreen(ctx context.Context, p *projectRow, target *EnvTargetRow, in ReleaseInput, operator, yamlContent string, reg *registryCred) (*Release, error) {
+func (s *Service) startBlueGreen(ctx context.Context, p *projectRow, target *EnvTargetRow, in ReleaseInput, operator, yamlContent string, reg *registryCred, rollbackOf ...uint) (*Release, error) {
 	if s.canary == nil {
 		return nil, errors.New("蓝绿发布依赖的配置渲染器未装配")
-	}
-	oldColor, err := s.activeColorChecked(ctx, in.ProjectID)
-	if err != nil {
-		return nil, err
 	}
 	rel := Release{
 		ProjectID: in.ProjectID, EnvType: in.EnvType, Tag: in.Tag,
 		ServerID: target.ServerID, Runtime: "compose",
-		ReleaseBy: operator, Status: ReleaseRunning, Color: oppositeColor(oldColor),
+		ReleaseBy: operator, Status: ReleaseRunning, RollbackOf: rollbackOfRef(rollbackOf),
 		Output: time.Now().Format("15:04:05") + " 发布已受理，后台执行中…",
 	}
 	if err := s.db.WithContext(ctx).Create(&rel).Error; err != nil {
 		return nil, err
 	}
+	work := rel
 	jobs.GoSafe("release:bluegreen", func() {
-		s.executeBlueGreen(context.WithoutCancel(ctx), p, target, in, &rel, yamlContent, reg)
+		s.executeBlueGreen(context.WithoutCancel(ctx), p, target, in, &work, yamlContent, reg)
 	})
 	return &rel, nil
 }
 
-// executeBlueGreen 蓝绿发布主链路。失败语义分两段：
-//   - conf 切换（步骤 3）成功前失败：销毁新颜色域，线上零影响；
-//   - conf 切换成功后失败（仅 BGState 落库等极端情况）：流量已在新域上，
-//     绝不能销毁新域——落 failed 记录注明现场，人工介入。
-//
+// 发送切流指令之前的门禁失败才允许清理候选域。
 // 全程项目级互斥（与 canary.Publish 共锁）：conf 的写入时序必须串行化，
 // 否则双发布/发布与灰度交错会互相销毁对方刚切好的域或写坏 conf。
 func (s *Service) executeBlueGreen(ctx context.Context, p *projectRow, target *EnvTargetRow, in ReleaseInput, rel *Release, yamlContent string, reg *registryCred) {
 	unlock := projlock.Lock(in.ProjectID)
 	defer unlock()
 
-	// registry 凭据在后台任务内登录/登出：后台生命周期覆盖全部 pull/up 阶段
-	//（login 放在锁后，避免与并发发布/灰度的 logout 交错）。
-	if reg != nil && reg.HasCred {
-		if err := s.res.RegistryLogin(ctx, target.ServerID, strings.SplitN(reg.Address, "/", 2)[0], reg.Username, reg.Password); err != nil {
-			rel.Status = ReleaseFailed
-			rel.Output = time.Now().Format("15:04:05") + " 目标机 registry 登录失败: " + err.Error()
-			_ = s.db.Model(&Release{}).Where("id = ?", rel.ID).
-				Updates(map[string]any{"status": ReleaseFailed, "output": rel.Output})
-			s.notifyRelease(ctx, p, rel)
-			return
-		}
-		defer s.res.RegistryLogout(context.WithoutCancel(ctx), target.ServerID, reg.Address)
-	}
-
+	db := s.db.WithContext(ctx)
 	norm := strx.NormalizeName(p.Name)
-	oldColor := s.ActiveColor(ctx, in.ProjectID)
-	if c, err := s.activeColorChecked(ctx, in.ProjectID); err == nil {
-		oldColor = c
-	}
-	newColor := rel.Color // startBlueGreen 已定（与当前活跃色相反）
-	newDomain := s.colorDomain(norm, newColor)
 	drain := drainWindowDefault
 	if in.DrainSecs > 0 {
 		drain = time.Duration(in.DrainSecs) * time.Second
@@ -217,6 +196,39 @@ func (s *Service) executeBlueGreen(ctx context.Context, p *projectRow, target *E
 		}
 		s.notifyRelease(ctx, p, rel)
 	}
+	abort := func(err error) {
+		step("停止发布: %v", err)
+		record(ReleaseFailed)
+	}
+	if err := projlock.Check(db, in.ProjectID); err != nil {
+		abort(err)
+		return
+	}
+	if err := s.recheckTarget(ctx, in, target); err != nil {
+		abort(err)
+		return
+	}
+	// 受理时可能排在另一次切流之后，拿到项目锁才可选色。
+	oldColor, err := s.CheckedActiveColor(ctx, in.ProjectID)
+	if err != nil {
+		abort(err)
+		return
+	}
+	newColor := oppositeColor(oldColor)
+	rel.Color = newColor
+	result := db.Model(&Release{}).Where("id = ?", rel.ID).Update("color", newColor)
+	if result.Error != nil || result.RowsAffected != 1 {
+		abort(fmt.Errorf("记录候选颜色失败: %v", result.Error))
+		return
+	}
+	newDomain := s.colorDomain(norm, newColor)
+	if reg != nil && reg.HasCred {
+		if err := s.res.RegistryLogin(ctx, target.ServerID, strings.SplitN(reg.Address, "/", 2)[0], reg.Username, reg.Password); err != nil {
+			abort(fmt.Errorf("目标机 registry 登录失败: %w", err))
+			return
+		}
+		defer s.res.RegistryLogout(context.WithoutCancel(ctx), target.ServerID, reg.Address)
+	}
 	fail := func(err error) {
 		// 仅在 conf 尚未切换到新域时才可安全销毁新域
 		if out, derr := s.res.DestroyCompose(ctx, target.ServerID, newDomain); derr != nil {
@@ -238,10 +250,7 @@ func (s *Service) executeBlueGreen(ctx context.Context, p *projectRow, target *E
 	// {env} 挂载段恒 prod（蓝绿是 prod 环境形态，与 canary 同源 prod 配置）
 	step("部署新颜色域 %s（标签 %s）", newDomain, in.Tag)
 	out, _, activeContainer, err := s.res.DeployComposeToImageEnv(ctx, target.ServerID, newDomain, yamlContent,
-		s.imageFor(ctx, in.ProjectID, in.Tag), "prod")
-	if err == nil {
-		s.recordActiveContainer(ctx, in.ProjectID, newDomain, activeContainer)
-	}
+		reg.imageFor(p.Name, in.Tag), "prod")
 	if err != nil {
 		step("部署输出:\n%s", out)
 		fail(fmt.Errorf("新颜色域部署失败: %w", err))
@@ -255,24 +264,43 @@ func (s *Service) executeBlueGreen(ctx context.Context, p *projectRow, target *E
 		return
 	}
 
-	// 3. 整份 conf 切换：渲染（upstream 直指新颜色域）→ 写入（备份 + nginx -t
-	// + reload 任一失败远端脚本自动还原备份，磁盘回到旧 conf）→ 落库活跃色
-	conf, err := s.canary.FullConf(ctx, in.ProjectID, newColor)
+	// 3. 已通过门禁的候选只传给渲染器。旧状态保留到远端确认成功。
+	if activeContainer == "" {
+		activeContainer = newDomain + "-server-1"
+	}
+	conf, err := s.canary.CandidateConf(ctx, in.ProjectID, newColor, activeContainer, "")
 	if err != nil {
 		fail(fmt.Errorf("渲染 nginx 配置失败: %w", err))
 		return
 	}
-	step("切换 nginx conf → %s（写入 + nginx -t + reload，失败自动还原备份）", newColor)
-	out, err = s.res.DeployNginxConf(ctx, target.ServerID, norm, conf)
+	activate, err := conf.Prepare(ctx, s.res, target.ServerID, norm)
 	if err != nil {
-		fail(fmt.Errorf("nginx 切换失败（旧配置未受影响）: %w\n%s", err, out))
+		fail(err)
 		return
 	}
-	if err := s.db.WithContext(ctx).Save(&BGState{ProjectID: in.ProjectID, ActiveColor: newColor}).Error; err != nil {
-		// 流量已切到健康的新域：绝不能销毁它。留痕人工修 DB 后即完全一致。
-		step("严重：nginx 已切到 %s 且新域健康，但蓝绿状态落库失败: %v", newColor, err)
-		step("新颜色域 %s 保留运行，请检查数据库后重试发布或手动修正 blue_green_states", newDomain)
-		record(ReleaseFailed)
+	suffix := ""
+	if oldColor != "" {
+		suffix = "-" + oldColor
+	}
+	change := projlock.Pending{ProjectID: in.ProjectID, ServerID: target.ServerID,
+		ReleaseID: rel.ID, Operation: "prod", Previous: norm + "-prod" + suffix, Candidate: activeContainer, Operator: rel.ReleaseBy}
+	if err := db.Create(&change).Error; err != nil {
+		fail(fmt.Errorf("写入待核对记录失败，未发送切流指令: %w", err))
+		return
+	}
+	step("切换 nginx conf → %s（主机 %d，候选 %s）", newColor, target.ServerID, activeContainer)
+	out, err = activate(ctx)
+	if err != nil {
+		abort(fmt.Errorf("nginx 切换结果待核对，保留新旧域并阻断后续变更: %w\n%s", err, out))
+		return
+	}
+	step("业务入口探测通过，核对到预期容器")
+	state := BGState{ProjectID: in.ProjectID, ActiveColor: newColor, ActiveContainer: activeContainer,
+		ActiveReleaseID: rel.ID}
+	if err := change.Complete(db, func(tx *gorm.DB) error {
+		return tx.Save(&state).Error
+	}); err != nil {
+		abort(fmt.Errorf("蓝绿状态落库失败，候选域 %s 保留运行，入口待核对: %w", newDomain, err))
 		return
 	}
 

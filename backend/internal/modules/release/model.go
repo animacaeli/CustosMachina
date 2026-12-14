@@ -6,6 +6,7 @@ package release
 import (
 	"time"
 
+	"github.com/custos-machina/backend/internal/pkg/projlock"
 	"gorm.io/gorm"
 )
 
@@ -41,6 +42,7 @@ type BGState struct {
 	ActiveColor string `gorm:"size:8;not null" json:"activeColor"` // blue | green
 	// 活跃域实际入口容器名（部署形态决定：占位符 compose=<域>-1；存量=<域>-server-1；
 	// conf 渲染直接引用，避免两代命名规则在渲染层推断）
+	ActiveReleaseID uint   `gorm:"not null;default:0" json:"activeReleaseId"`
 	ActiveContainer string `gorm:"size:128" json:"activeContainer"`
 	// 转正后的稳态容器名（空=未转正；转正= rename 到 <proj>-prod-1 + conf 恒定名）
 	PromotedContainer string    `gorm:"size:128" json:"promotedContainer"`
@@ -61,4 +63,4 @@ type CanaryState struct {
 func (CanaryState) TableName() string { return "canary_states" }
 
 // Models 返回本模块需要自动迁移的模型。
-func Models() []any { return []any{&Release{}, &BGState{}, &CanaryState{}} }
+func Models() []any { return []any{&Release{}, &BGState{}, &CanaryState{}, &projlock.Pending{}} }
