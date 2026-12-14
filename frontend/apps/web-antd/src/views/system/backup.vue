@@ -1,7 +1,7 @@
 <script lang="ts" setup>
 import type { BackupJob, BackupRun } from '#/api/system/backup';
 
-import { onMounted, reactive, ref } from 'vue';
+import { onBeforeUnmount, onMounted, reactive, ref } from 'vue';
 
 import { message } from 'ant-design-vue';
 
@@ -26,7 +26,14 @@ const servers = ref<Array<{ id: number; name: string }>>([]);
 const historyJobId = ref<0 | number>(0);
 const history = ref<BackupRun[]>([]);
 const historyLoading = ref(false);
-const running = ref(0);
+const running = reactive(new Map<number, number>());
+const accepting = new Set<number>();
+const timers = new Map<number, ReturnType<typeof setTimeout>>();
+let disposed = false;
+onBeforeUnmount(() => {
+  disposed = true;
+  for (const timer of timers.values()) clearTimeout(timer);
+});
 
 async function load() {
   loading.value = true;
@@ -188,27 +195,77 @@ async function remove(j: BackupJob) {
 }
 
 async function run(j: BackupJob) {
-  running.value = j.id;
+  if (running.has(j.id)) return;
+  running.set(j.id, 0);
+  accepting.add(j.id);
+  historyJobId.value = j.id;
+  history.value = [];
   try {
-    const runResult = await runBackupJobApi(j.id);
-    if (runResult.status === 'success') {
-      message.success(`备份完成：${runResult.artifact}`);
-    } else {
-      message.warning(runResult.output || '备份失败，查看运行历史');
-    }
-    await loadHistory(j.id);
+    const accepted = await runBackupJobApi(j.id);
+    if (disposed) return;
+    running.set(j.id, accepted.id);
+    message.info(`备份 #${accepted.id} 已受理，可在运行历史查看进度`);
+  } catch (error: any) {
+    if (disposed) return;
+    const refused = error?.response?.status === 400;
+    message.warning(
+      refused
+        ? extractErrMsg(error, '备份未受理，请核对运行历史')
+        : '未能确认是否已受理，请核对运行历史，避免重复触发。',
+    );
   } finally {
-    running.value = 0;
+    accepting.delete(j.id);
   }
+  await loadHistory(j.id, false);
 }
 
-async function loadHistory(id: number) {
-  historyJobId.value = id;
-  historyLoading.value = true;
+const historyRequest = new Map<number, number>();
+async function loadHistory(id: number, show = true) {
+  if (disposed) return;
+  clearTimeout(timers.get(id));
+  timers.delete(id);
+  const request = (historyRequest.get(id) ?? 0) + 1;
+  historyRequest.set(id, request);
+  if (show) {
+    if (historyJobId.value !== id) history.value = [];
+    historyJobId.value = id;
+    historyLoading.value = true;
+  }
   try {
-    history.value = await getBackupRunsApi(id);
+    const rows = (await getBackupRunsApi(id)) ?? [];
+    if (disposed || request !== historyRequest.get(id)) return;
+    if (historyJobId.value === id) history.value = rows;
+    // 点击历史可能比受理请求先返回，不应提前放开“立即备份”。
+    if (accepting.has(id)) return;
+    const runId = running.get(id);
+    const current = runId
+      ? rows.find((r) => r.id === runId)
+      : rows.find((r) => r.status === 'running');
+    if (current?.status === 'running') {
+      running.set(id, current.id);
+      timers.set(
+        id,
+        setTimeout(() => loadHistory(id, false), 2500),
+      );
+      return;
+    }
+    running.delete(id);
+    if (runId && current?.status === 'success') {
+      message.success(
+        `备份 #${runId} 已生成 · ${current.artifact}，恢复需单独验证`,
+      );
+    } else if (runId) {
+      message.warning(
+        current?.output || `备份 #${runId} 结果待核对，请刷新历史`,
+      );
+    }
+  } catch {
+    if (request === historyRequest.get(id) && running.has(id)) {
+      message.warning('备份进度暂不可用，请刷新运行历史核对结果。');
+    }
   } finally {
-    historyLoading.value = false;
+    if (historyJobId.value === id && request === historyRequest.get(id))
+      historyLoading.value = false;
   }
 }
 
@@ -242,8 +299,8 @@ function humanBytes(n: number) {
   <div class="p-4">
     <div class="mb-3 flex items-center justify-between">
       <span class="text-muted-foreground text-xs">
-        platform_self 含密钥份额（口令加密），恢复见 docs/RESTORE.md 与
-        deploy/restore.sh；失败告警走「管理后台 → 通知路由」backup_failed 源
+        平台自备份需要独立口令。生成后请在隔离实例完成恢复演练，步骤见
+        docs/RESTORE.md。
       </span>
       <a-button type="primary" @click="openCreate">新建任务</a-button>
     </div>
@@ -280,7 +337,8 @@ function humanBytes(n: number) {
             <a-button
               size="small"
               type="primary"
-              :loading="running === record.id"
+              :disabled="running.has(record.id)"
+              :loading="running.has(record.id)"
               @click="run(record)"
             >
               立即备份
@@ -309,6 +367,7 @@ function humanBytes(n: number) {
       </div>
       <a-table
         :columns="[
+          { title: '编号', dataIndex: 'id', width: 72 },
           { title: '时间', dataIndex: 'startedAt', width: 180 },
           { title: '触发', dataIndex: 'trigger', width: 80 },
           { title: '状态', dataIndex: 'status', width: 90 },
@@ -393,13 +452,10 @@ function humanBytes(n: number) {
         </a-form-item>
         <template v-if="form.storage === 'local'">
           <a-form-item
-            label="产物目录（建议在 /data 之外，避免自备份递归排除）"
+            label="产物目录（请使用平台数据目录外的独立挂载）"
             required
           >
-            <a-input
-              v-model:value="form.localDir"
-              placeholder="/data/backups-ext"
-            />
+            <a-input v-model:value="form.localDir" placeholder="/backups" />
           </a-form-item>
         </template>
         <template v-else>

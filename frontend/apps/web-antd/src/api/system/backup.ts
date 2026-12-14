@@ -75,7 +75,12 @@ export async function deleteBackupJobApi(id: number) {
 }
 
 export async function runBackupJobApi(id: number) {
-  return requestClient.post<BackupRun>(`/backup-jobs/${id}/run`);
+  const config = { params: { async: true }, silentError: true };
+  return requestClient.post<BackupRun>(
+    `/backup-jobs/${id}/run`,
+    undefined,
+    config,
+  );
 }
 
 export async function getBackupRunsApi(id: number) {

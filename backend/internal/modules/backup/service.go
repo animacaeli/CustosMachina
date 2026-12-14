@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/robfig/cron/v3"
@@ -24,6 +25,7 @@ import (
 )
 
 var ErrNotFound = errors.New("备份任务不存在")
+var ErrRunning = errors.New("上一轮备份仍在执行，请查看运行历史")
 
 // EventNotifier 统一别名（notify 是唯一生产实现；历史上 6 份逐字相同的声明收敛于此）。
 type EventNotifier = notify.EventNotifier
@@ -41,6 +43,7 @@ type Service struct {
 	cfg      *config.Config
 	ssh      SSHExecutor // 可空：无远端任务时不注入也可
 	notifier EventNotifier
+	active   sync.Map // job ID → struct{}，单实例内覆盖查重、受理、执行和收尾
 }
 
 // 密文字段绑定（GCM AAD）
@@ -60,7 +63,9 @@ func (s *Service) SetNotifier(n EventNotifier) { s.notifier = n }
 // NewScheduler 扫描型调度（对齐 cron 模块模式）：30s 扫到点任务；
 // 24h 清理过期运行记录。返回 cleanup。
 func NewScheduler(svc *Service) (*Scheduler, func(), error) {
-	svc.recoverDangling()
+	if err := svc.recoverDangling(); err != nil {
+		return nil, nil, fmt.Errorf("核对未完成的备份任务: %w", err)
+	}
 	g := jobs.NewGroup(
 		jobs.Job{Name: "backup:sched", Interval: 30 * time.Second, Fn: svc.scanDue},
 		jobs.Job{Name: "backup:purge", Interval: 24 * time.Hour, Fn: svc.purgeOldRuns},
@@ -78,9 +83,9 @@ func (s *Service) purgeOldRuns(ctx context.Context) error {
 }
 
 // recoverDangling 平台重启恢复：悬空 running 记录标 unknown。
-func (s *Service) recoverDangling() {
-	s.db.Model(&Run{}).Where("status = ?", RunRunning).
-		Updates(map[string]any{"status": RunUnknown, "output": "平台重启，结果未知（调度器恢复时标记）"})
+func (s *Service) recoverDangling() error {
+	return s.db.Model(&Run{}).Where("status = ?", RunRunning).
+		Updates(map[string]any{"status": RunUnknown, "output": "平台重启，结果未知（调度器恢复时标记）"}).Error
 }
 
 func (s *Service) scanDue(ctx context.Context) error {
@@ -92,35 +97,34 @@ func (s *Service) scanDue(ctx context.Context) error {
 		return err
 	}
 	for _, j := range due {
-		s.scheduleNext(ctx, &j, now)
-		if s.concurrentRunning(j.ID) {
-			continue // 上一轮还没结束：跳过本触发点（Forbid 语义）
+		if err := s.scheduleNext(ctx, &j, now); err != nil {
+			logger.Warnf("[backup] 无法推进下次执行时间 job=%d: %v", j.ID, err)
+			continue
 		}
-		jobs.GoSafe("backup:run", func() {
-			if _, err := s.execute(context.WithoutCancel(ctx), &j, TriggerSchedule); err != nil {
-				logger.Warnf("[backup] 调度执行失败 job=%q: %v", j.Name, err)
-			}
-		})
+		if _, err := s.startRun(ctx, &j, TriggerSchedule, true); err != nil && !errors.Is(err, ErrRunning) {
+			logger.Warnf("[backup] 调度受理失败 job=%q: %v", j.Name, err)
+		}
 	}
 	return nil
 }
 
 // scheduleNext 无论本轮是否真正执行，先把 next_run_at 推进
 // （跳过不补跑，对齐 cron 模块 missed 语义——平台宕机错过的触发点不补偿）。
-func (s *Service) scheduleNext(ctx context.Context, j *Job, now time.Time) {
+func (s *Service) scheduleNext(ctx context.Context, j *Job, now time.Time) error {
 	sched, err := cron.ParseStandard(j.Schedule)
 	if err != nil {
-		return
+		return err
 	}
 	next := sched.Next(now)
 	j.NextRunAt = &next
-	s.db.WithContext(ctx).Model(&Job{}).Where("id = ?", j.ID).Update("next_run_at", next)
-}
-
-func (s *Service) concurrentRunning(jobID uint) bool {
-	var n int64
-	s.db.Model(&Run{}).Where("job_id = ? AND status = ?", jobID, RunRunning).Count(&n)
-	return n > 0
+	result := s.db.WithContext(ctx).Model(&Job{}).Where("id = ? AND enabled = ? AND next_run_at <= ?", j.ID, true, now).Update("next_run_at", next)
+	if result.Error != nil {
+		return result.Error
+	}
+	if result.RowsAffected != 1 {
+		return errors.New("调度已变更")
+	}
+	return nil
 }
 
 // ---- CRUD ----
@@ -148,7 +152,7 @@ type SaveJobInput struct {
 // RemotePath 拆分后拼进目标机 shell，空格/分号/引号都是注入面）。
 var remotePathRe = regexp.MustCompile(`^/[a-zA-Z0-9][a-zA-Z0-9._/-]*$`)
 
-func (s *Service) validateJob(in SaveJobInput) error {
+func (s *Service) validateJob(ctx context.Context, in SaveJobInput) error {
 	if in.ProjectID != nil && *in.ProjectID != 0 && in.Type != TypeRemoteDir {
 		return fmt.Errorf("仅远端目录备份可关联项目")
 	}
@@ -166,15 +170,20 @@ func (s *Service) validateJob(in SaveJobInput) error {
 			return fmt.Errorf("远端目录须为绝对路径，且仅含字母数字与 . _ - /（不支持空格、中文与特殊符号）")
 		}
 	case TypePlatformSelf:
-		if in.Passphrase == "" {
-			// 编辑场景允许留空（保留原口令），由调用方区分；新建在 Create 强校验
+		if strings.ContainsAny(in.Passphrase, "\r\n\x00") {
+			return errors.New("恢复工具需要单行备份口令")
 		}
 		if s.cfg.Database.Driver != "sqlite" {
 			return fmt.Errorf("platform_self 暂仅支持 sqlite 部署（当前 %s）", s.cfg.Database.Driver)
 		}
-		if in.Storage == StorageS3 && in.Passphrase == "" {
-			return fmt.Errorf("platform_self 备份必须配置口令（密钥份额加密）")
+	}
+	// 所有本地输出共用同一边界，远端拉回的归档也不能混入 SQLite 的数据树。
+	if in.Storage == StorageLocal && s.cfg.Database.Driver == "sqlite" {
+		live, err := sqliteFile(s.db.WithContext(ctx))
+		if err != nil {
+			return err
 		}
+		return validateLocalDir(filepath.Dir(live), in.LocalDir)
 	}
 	return nil
 }
@@ -190,7 +199,7 @@ func (s *Service) encryptField(plain, aad string) (string, error) {
 }
 
 func (s *Service) CreateJob(ctx context.Context, in SaveJobInput) (*Job, error) {
-	if err := s.validateJob(in); err != nil {
+	if err := s.validateJob(ctx, in); err != nil {
 		return nil, err
 	}
 	if in.Type == TypePlatformSelf && in.Passphrase == "" {
@@ -238,7 +247,7 @@ func (s *Service) CreateJob(ctx context.Context, in SaveJobInput) (*Job, error) 
 }
 
 func (s *Service) UpdateJob(ctx context.Context, id uint, in SaveJobInput) (*Job, error) {
-	if err := s.validateJob(in); err != nil {
+	if err := s.validateJob(ctx, in); err != nil {
 		return nil, err
 	}
 	var j Job
@@ -248,6 +257,9 @@ func (s *Service) UpdateJob(ctx context.Context, id uint, in SaveJobInput) (*Job
 		}
 		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&j, id).Error; err != nil {
 			return ErrNotFound
+		}
+		if in.Type == TypePlatformSelf && in.Passphrase == "" && j.PassphraseEnc == "" {
+			return fmt.Errorf("platform_self 备份必须配置口令（密钥份额加密）")
 		}
 		j.Name, j.Type, j.Enabled, j.Schedule = in.Name, in.Type, in.Enabled, in.Schedule
 		j.ServerID, j.RemotePath = in.ServerID, in.RemotePath
@@ -348,43 +360,68 @@ func (s *Service) ListRuns(ctx context.Context, jobID uint, limit int) ([]Run, e
 
 // TriggerRun 手动触发（并发保护同调度）。
 func (s *Service) TriggerRun(ctx context.Context, id uint) (*Run, error) {
+	return s.trigger(ctx, id, false)
+}
+
+func (s *Service) trigger(ctx context.Context, id uint, async bool) (*Run, error) {
 	var j Job
 	if err := s.db.WithContext(ctx).First(&j, id).Error; err != nil {
-		return nil, ErrNotFound
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, ErrNotFound
+		}
+		return nil, err
 	}
-	if s.concurrentRunning(j.ID) {
-		return nil, fmt.Errorf("上一轮备份仍在执行，请稍候")
+	return s.startRun(ctx, &j, TriggerManual, async)
+}
+
+// 检查和创建必须在同一个临界区。调度跳过占用中的任务，不排队补跑。
+func (s *Service) startRun(ctx context.Context, j *Job, trigger string, async bool) (*Run, error) {
+	if _, busy := s.active.LoadOrStore(j.ID, struct{}{}); busy {
+		return nil, ErrRunning
 	}
-	return s.execute(ctx, &j, TriggerManual)
+	handedOff := false
+	defer func() {
+		if !handedOff {
+			s.active.Delete(j.ID)
+		}
+	}()
+	var n int64
+	if err := s.db.WithContext(ctx).Model(&Run{}).
+		Where("job_id = ? AND status = ?", j.ID, RunRunning).Count(&n).Error; err != nil {
+		return nil, fmt.Errorf("检查备份运行状态失败: %w", err)
+	}
+	if n != 0 {
+		return nil, ErrRunning
+	}
+	ctx = context.WithoutCancel(ctx)
+	run := Run{JobID: j.ID, JobName: j.Name, Trigger: trigger, Status: RunRunning, StartedAt: time.Now()}
+	if err := s.db.WithContext(ctx).Create(&run).Error; err != nil {
+		return nil, err
+	}
+	if !async {
+		return s.execute(ctx, j, &run)
+	}
+	// 返回受理时的快照，避免 HTTP 序列化与后台更新同一对象。
+	work := run
+	handedOff = true
+	jobs.GoSafe("backup:run", func() {
+		defer s.active.Delete(j.ID)
+		if _, err := s.execute(ctx, j, &work); err != nil {
+			logger.Warnf("[backup] 任务执行失败 job=%d run=%d: %v", j.ID, work.ID, err)
+		}
+	})
+	return &run, nil
 }
 
 // ---- 执行 ----
 
-// dataDir 从 sqlite DSN 推导平台数据目录。
-func (s *Service) dataDir() string {
-	dsn := s.cfg.Database.DSN
-	if dsn == "" {
-		return ""
-	}
-	dsn = strings.TrimPrefix(strings.TrimPrefix(dsn, "file:"), "sqlite:")
-	if i := strings.IndexByte(dsn, '?'); i >= 0 {
-		dsn = dsn[:i]
-	}
-	return filepath.Dir(dsn)
-}
-
-func (s *Service) execute(ctx context.Context, j *Job, trigger string) (*Run, error) {
-	// 备份全程脱离请求 ctx：手动触发时客户端断开（页面关闭/网关超时）
-	// 不得中断大文件打包与 S3 上传——结果落 run 历史，成败均可查询
-	ctx = context.WithoutCancel(ctx)
-	run := &Run{JobID: j.ID, JobName: j.Name, Trigger: trigger, Status: RunRunning, StartedAt: time.Now()}
-	if err := s.db.WithContext(ctx).Create(run).Error; err != nil {
-		return nil, err
-	}
+func (s *Service) execute(ctx context.Context, j *Job, run *Run) (*Run, error) {
 	fail := func(err error) (*Run, error) {
 		run.Status = RunFailed
 		run.Output = truncate(err.Error(), 4000)
-		if s.db.Model(run).Updates(map[string]any{"status": run.Status, "output": run.Output}).Error == nil {
+		if saveErr := s.db.Model(run).Updates(map[string]any{"status": run.Status, "output": run.Output}).Error; saveErr != nil {
+			err = errors.Join(err, fmt.Errorf("记录备份失败状态: %w", saveErr))
+		} else {
 			s.recordRun(ctx, j, run)
 		}
 		s.notifyFailure(ctx, j, err)
@@ -402,7 +439,7 @@ func (s *Service) execute(ctx context.Context, j *Job, trigger string) (*Run, er
 		job:       *j,
 		cipher:    s.cipher,
 		masterKey: s.cfg.Secrets.MasterKey,
-		dataDir:   s.dataDir(),
+		db:        s.db,
 		sshRun: func(ctx context.Context, serverID uint, cmd string, timeout time.Duration) (string, error) {
 			return s.ssh.RunCommandOn(ctx, serverID, cmd, "", timeout)
 		},
@@ -410,13 +447,14 @@ func (s *Service) execute(ctx context.Context, j *Job, trigger string) (*Run, er
 			return s.ssh.SftpDownload(serverID, remote, w)
 		},
 	}
-	prefix := j.S3Prefix + "/"
+	// 同前缀任务各自轮转。旧版产物无法判定所有权，留给管理员显式清理。
+	prefix := fmt.Sprintf("%s/job-%d/", j.S3Prefix, j.ID)
 	if j.Storage == StorageLocal {
-		prefix = j.S3Prefix + "-" // 本地无目录分层：前缀-时间戳 命名
+		prefix = fmt.Sprintf("job-%d-%s-", j.ID, j.S3Prefix)
 	}
 	name := artifactName(prefix)
 
-	// 构建到临时文件再上传（需要 size；本地存储则直接流式落盘）
+	// 构建到临时文件，完整关闭并取得大小后再交给存储。
 	tmp, tmpErr := os.CreateTemp("", "custos-bk-*.tar.gz")
 	if tmpErr != nil {
 		return fail(tmpErr)
@@ -450,13 +488,16 @@ func (s *Service) execute(ctx context.Context, j *Job, trigger string) (*Run, er
 	_ = f.Close()
 
 	// 保留清理（失败不阻断本次成功）
-	removed, _ := enforceRetention(ctx, st, prefix, j.RetentionCount)
+	removed, retentionErr := enforceRetention(putCtx, st, prefix, j.RetentionCount)
 
 	run.Status = RunSuccess
 	run.Artifact = name
 	run.SizeBytes = fi.Size()
 	run.Output = fmt.Sprintf("产物 %s（%s，%d 项%s）；保留清理 %d 个",
 		name, humanBytes(fi.Size()), mf.Entries, retentionNote(removed), removed)
+	if retentionErr != nil {
+		run.Output += "，清理未完成: " + truncate(retentionErr.Error(), 500)
+	}
 	if err := s.db.Model(run).Updates(map[string]any{
 		"status": run.Status, "artifact": run.Artifact, "size_bytes": run.SizeBytes, "output": run.Output,
 	}).Error; err != nil {

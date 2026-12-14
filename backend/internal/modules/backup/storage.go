@@ -63,14 +63,14 @@ type localStorage struct{ dir string }
 func (l *localStorage) String() string { return "local:" + l.dir }
 
 func (l *localStorage) Put(_ context.Context, name string, _ int64, r io.Reader) error {
-	tmp := filepath.Join(l.dir, name+".part")
-	f, err := os.Create(tmp)
+	f, err := os.CreateTemp(l.dir, ".custos-*.part")
 	if err != nil {
 		return err
 	}
+	tmp := f.Name()
+	defer os.Remove(tmp)
 	if _, err := io.Copy(f, r); err != nil {
 		_ = f.Close()
-		_ = os.Remove(tmp)
 		return err
 	}
 	if err := f.Close(); err != nil {
@@ -80,16 +80,15 @@ func (l *localStorage) Put(_ context.Context, name string, _ int64, r io.Reader)
 }
 
 func (l *localStorage) List(_ context.Context, prefix string) ([]string, error) {
-	matches, err := filepath.Glob(filepath.Join(l.dir, prefix+"*"))
+	entries, err := os.ReadDir(l.dir)
 	if err != nil {
 		return nil, err
 	}
-	out := make([]string, 0, len(matches))
-	for _, m := range matches {
-		if strings.HasSuffix(m, ".part") {
-			continue
+	var out []string
+	for _, entry := range entries {
+		if entry.Type().IsRegular() && strings.HasPrefix(entry.Name(), prefix) && strings.HasSuffix(entry.Name(), ".tar.gz") {
+			out = append(out, entry.Name())
 		}
-		out = append(out, filepath.Base(m))
 	}
 	sort.Strings(out)
 	return out, nil
@@ -139,7 +138,22 @@ func enforceRetention(ctx context.Context, st storage, prefix string, retention 
 	if err != nil {
 		return 0, err
 	}
-	// 只清理本任务命名规则的产物（前缀过滤已保证）
+	// 相同前缀的人工副本、子目录和其他任务产物不能参与轮转。
+	owned := names[:0]
+	for _, name := range names {
+		suffix, ok := strings.CutPrefix(name, prefix)
+		if !ok {
+			continue
+		}
+		stamp, ok := strings.CutSuffix(suffix, ".tar.gz")
+		if !ok {
+			continue
+		}
+		if parsed, err := time.Parse(artifactTimestamp, stamp); err == nil && parsed.Format(artifactTimestamp) == stamp {
+			owned = append(owned, name)
+		}
+	}
+	names = owned
 	for len(names) > retention {
 		oldest := names[0]
 		if dErr := st.Delete(ctx, oldest); dErr != nil {
@@ -151,7 +165,9 @@ func enforceRetention(ctx context.Context, st storage, prefix string, retention 
 	return removed, nil
 }
 
+const artifactTimestamp = "20060102T150405.000000000Z"
+
 // artifactName 产物命名：prefix + 时间戳（字典序即时间序，保留清理依赖）。
 func artifactName(jobPrefix string) string {
-	return fmt.Sprintf("%s%s.tar.gz", jobPrefix, time.Now().UTC().Format("20060102T150405Z"))
+	return fmt.Sprintf("%s%s.tar.gz", jobPrefix, time.Now().UTC().Format(artifactTimestamp))
 }

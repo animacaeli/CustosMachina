@@ -103,7 +103,7 @@ func (h *Handler) run(c *gin.Context) {
 	if !ok {
 		return
 	}
-	run, err := h.svc.TriggerRun(c.Request.Context(), id)
+	run, err := h.svc.trigger(c.Request.Context(), id, c.Query("async") == "true")
 	if err != nil && err != ErrNotFound {
 		httpx.FailBadRequest(c, err.Error())
 		return

@@ -18,6 +18,10 @@ frontend**/.vite/
 # --- 本地环境 ---
 .env.local
 deploy/.env
+# 默认恢复目录及其受限密钥文件
+custos-data/
+custos-data.env
+deploy/__pycache__/
 .vscode
 .idea/
 test-results/

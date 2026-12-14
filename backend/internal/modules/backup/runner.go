@@ -4,13 +4,15 @@ import (
 	"archive/tar"
 	"compress/gzip"
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"fmt"
 	"io"
-	"os"
 	"path/filepath"
 	"strings"
 	"time"
+
+	"gorm.io/gorm"
 
 	"github.com/custos-machina/backend/internal/pkg/crypto"
 	"github.com/custos-machina/backend/internal/pkg/shellx"
@@ -24,14 +26,13 @@ var appVersion = "dev"
 func SetAppVersion(v string) { appVersion = v }
 
 func timeNowUTC() string { return time.Now().UTC().Format(time.RFC3339) }
-func timeNowUnix() int64 { return time.Now().Unix() }
 
 // runner 产物构建器：把任务定义变成一个 tar.gz 流（含 manifest）。
 type runner struct {
 	job       Job
 	cipher    *crypto.Cipher
 	masterKey string // 平台主密钥（仅 platform_self 的密钥份额用）
-	dataDir   string // 平台数据目录（sqlite DSN 推导）
+	db        *gorm.DB
 	sshRun    func(ctx context.Context, serverID uint, cmd string, timeout time.Duration) (string, error)
 	sftpPull  func(ctx context.Context, serverID uint, remote string, w io.Writer) (int64, error)
 }
@@ -55,6 +56,7 @@ type SSHRunner interface {
 // buildArtifact 构建产物写入 w。返回 manifest（含统计）。
 func (r *runner) buildArtifact(ctx context.Context, w io.Writer) (*manifest, error) {
 	gz := gzip.NewWriter(w)
+	gz.Comment = artifactMarker
 	tw := tar.NewWriter(gz)
 	mf := &manifest{Type: r.job.Type, AppVer: appVersion}
 
@@ -106,49 +108,7 @@ func (r *runner) writePlatformSelf(ctx context.Context, tw *tar.Writer, mf *mani
 	}
 	mf.KeyShare = "keyshare.enc"
 
-	// 数据目录（含 DB 文件——sqlite 即数据目录里的一个文件）
-	root := r.dataDir
-	if root == "" {
-		return fmt.Errorf("无法推导平台数据目录（仅支持 sqlite 部署的自备份）")
-	}
-	mf.HasDB = true
-	return filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		rel, relErr := filepath.Rel(root, path)
-		if relErr != nil {
-			return relErr
-		}
-		if rel == "." {
-			return nil
-		}
-		// 排除：备份产物自身目录与可再生日志
-		if d.IsDir() && (rel == "backups" || rel == "logs") {
-			return filepath.SkipDir
-		}
-		if !d.Type().IsRegular() {
-			return nil
-		}
-		info, statErr := d.Info()
-		if statErr != nil {
-			return statErr
-		}
-		hdr := &tar.Header{Name: filepath.ToSlash(filepath.Join("data", rel)), Size: info.Size(), Mode: int64(info.Mode()), ModTime: info.ModTime()}
-		if err := tw.WriteHeader(hdr); err != nil {
-			return err
-		}
-		f, openErr := os.Open(path)
-		if openErr != nil {
-			return openErr
-		}
-		defer func() { _ = f.Close() }()
-		if _, err := io.Copy(tw, f); err != nil {
-			return err
-		}
-		mf.Entries++
-		return nil
-	})
+	return r.archiveSnapshot(ctx, tw, mf)
 }
 
 // writeRemoteDir 远端目录备份：SSH tar 打包 → SFTP 拉回流式并入产物。
@@ -162,19 +122,18 @@ func (r *runner) writeRemoteDir(ctx context.Context, tw *tar.Writer, mf *manifes
 	if base == "" || base == "." {
 		return fmt.Errorf("远端目录路径不合法: %q", r.job.RemotePath)
 	}
-	tmpRemote := fmt.Sprintf("/tmp/custos-bk-%d.tar.gz", timeNowUnix())
+	tmpRemote := "/tmp/custos-bk-" + rand.Text() + ".tar.gz"
 	// 打包（在远端执行；失败时输出带回）。parent/base 源自用户填写的
 	// RemotePath，必须 shellQuote——校验白名单在 validateJob，这里是第二道防线
 	cmd := fmt.Sprintf("tar -czf %s -C %s %s && du -sh %s | cut -f1",
 		tmpRemote, shellx.Quote(strings.TrimRight(parent, "/")), shellx.Quote(base), tmpRemote)
+	defer func() {
+		_, _ = r.sshRun(context.WithoutCancel(ctx), r.job.ServerID, "rm -f "+shellx.Quote(tmpRemote), 30*time.Second)
+	}()
 	out, err := r.sshRun(ctx, r.job.ServerID, cmd, 10*time.Minute)
 	if err != nil {
 		return fmt.Errorf("远端打包失败: %v（%s）", err, truncate(out, 300))
 	}
-	defer func() {
-		// best-effort 清理远端临时文件
-		_, _ = r.sshRun(context.WithoutCancel(ctx), r.job.ServerID, "rm -f "+tmpRemote, 30*time.Second)
-	}()
 
 	// 拉回流式写入产物。读端任何失败路径都要 CloseWithError 解锁写端——
 	// io.Pipe 无 finalizer，读端被 GC 不会唤醒阻塞在 Write 的写端，
