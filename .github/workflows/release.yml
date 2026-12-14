@@ -89,25 +89,26 @@ jobs:
           cache-to: type=gha,mode=max
 
   publish:
-    name: 镜像设为公开
+    name: 验证三个公开镜像
     needs: images
     runs-on: ubuntu-latest
+    permissions: {}
     steps:
-      # GHCR 包可见性与仓库独立（新包默认 private），显式设为 public
-      - name: 设置 ghcr 包公开
+      - name: 匿名拉取 linux/amd64 镜像
         run: |
-          set -e
-          for pkg in custos-machina-backend custos-machina-frontend custos-machina; do
-            echo "::group::${pkg}"
-            curl -sS -X PATCH \
-              -H "Authorization: Bearer ${GITHUB_TOKEN}" \
-              -H "Accept: application/vnd.github+json" \
-              https://api.github.com/user/packages/container/${pkg} \
-              -d '{"visibility":"public"}' -o /dev/null -w "%{http_code}\n"
-            echo "::endgroup::"
+          set -euo pipefail
+          version=latest
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then version="$GITHUB_REF_NAME"; fi
+          anonymous=$(mktemp -d)
+          repository=$(printf '%s' "$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')
+          for suffix in "" -backend -frontend; do
+            image="$REGISTRY/$repository$suffix:$version"
+            for attempt in 1 2 3; do
+              if docker --config "$anonymous" pull --platform linux/amd64 "$image"; then break; fi
+              if [[ "$attempt" == 3 ]]; then exit 1; fi
+              sleep 10
+            done
           done
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
   release:
     name: 创建 GitHub Release
@@ -121,6 +122,12 @@ jobs:
         with:
           generate_release_notes: true
           body: |
+            ## 升级前必读
+
+            先保留数据库、数据目录和主密钥的可恢复副本。Compose 目标需接入业务探测，历史蓝绿记录需核对活跃容器。配置下发客户端需提交内容版本和目标信息。SQLite 本地备份目录须放在数据目录外。
+
+            请先阅读[升级与回退说明](https://github.com/${{ github.repository }}/blob/${{ github.ref_name }}/docs/maintenance-progress.md#本批升级注意事项)和[变更日志](https://github.com/${{ github.repository }}/blob/${{ github.ref_name }}/CHANGELOG.md)。
+
             ## 镜像
 
             GHCR 包名强制小写，实际地址为：
@@ -129,10 +136,10 @@ jobs:
             - `${{ env.REGISTRY }}/animacaeli/custosmachina-backend:${{ github.ref_name }}`
             - `${{ env.REGISTRY }}/animacaeli/custosmachina-frontend:${{ github.ref_name }}`
 
-            ## 一键拉起
+            ## 首次部署
 
             ```bash
             cd deploy
-            cp .env.example .env   # 按需修改
+            cp -n .env.example .env   # 设置独立的 JWT 密钥及主密钥
             docker compose pull && docker compose up -d
             ```
