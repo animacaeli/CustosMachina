@@ -1,6 +1,6 @@
 # 当前状态（唯一真相源）
 
-> 各阶段计划文档（plan-*.md）自此只作决策历史，不再承担当前状态说明。
+> 本页只列已发布能力。P1 至 P8 阶段计划保留为历史记录。维护期按[可靠性专项](plan-maintenance-reliability.md)及[交付计划](plan-maintenance-delivery.md)推进，未发布结果见[实施记录](maintenance-progress.md)。
 > 更新时机：每次发版后同步本文件。
 
 - **版本**：v0.15.0（2026-11-13）
@@ -9,7 +9,7 @@
 
 ## 稳定能力
 
-主机纳管（agentless SSH / Web 终端 + 会话审计 / SFTP）、compose 与 k3s 双轨发布（蓝绿 / 灰度 / 回滚）、CI（gitea Actions + Jenkins，gitea/gitee webhook）、配置文件管理（版本 / diff / 下发 / 拉取 API / AgileConfig 同步）、定时任务（沙箱执行）、观测（O2 日志指标 / 告警模板化 / 告警事件留痕）、统一通知路由（企微 / 钉钉 / 飞书 / SMTP）、备份（本地 / S3）、证书（ACME lego）、三级角色权限（自定义角色 + 项目范围 + 终端主机 ACL）、AI（对话 / 告警诊断 / 建议卡——只建议不执行）。
+主机纳管（agentless SSH / Web 终端 + 会话审计 / SFTP）、Compose 发布（蓝绿 / 灰度 / 按历史标签回滚）、CI（gitea Actions + Jenkins，gitea/gitee webhook）、配置文件管理（版本 / diff / 下发 / 拉取 API / AgileConfig 同步）、定时任务（沙箱执行）、观测（O2 日志指标 / 告警模板化 / 告警事件留痕）、统一通知路由（企微 / 钉钉 / 飞书 / SMTP）、备份（本地 / S3）、证书（ACME lego）、三级角色权限（自定义角色 + 项目范围 + 终端主机 ACL）、AI（对话 / 告警诊断 / 建议卡——只建议不执行）。
 
 ## 实验能力（可用但未大规模验证）
 
@@ -20,7 +20,7 @@ k3s 载体全链路（真机 spike 通过，生产双轨并行中）、AI functi
 - 单实例假设（调度 / 限速 / 互斥均为进程内），多实例需重构
 - 凭据加密为字段级 AAD 绑定：行级互换仍可解、仅对新密文生效、新密文旧二进制解不开（回滚约束，见 SECURITY.md）
 - 供应链例外 2 项（braces / node-forge，修复版上游未发布，仅 dev/lint 链不进产物）——见 `frontend/scripts/pnpm-audit-allowlist.json`，到期日 2027-01-07
-- 前端测试口径（v0.12.15 补丁批核准）：vitest 67 文件/457 条（含 vben 上游单测）；E2E 5 spec/12 条主链路（登录/态势/就绪度/管理后台×2/项目创建/项目详情/发布取消无副作用/角色摘要/配置列表/编辑器 tokenization/ops 可读与 guest 拒绝）
+- 历史前端测试口径（仅对应 v0.12.15 补丁批）：vitest 67 文件/457 条（含 vben 上游单测）；E2E 5 spec/12 条主链路（登录/态势/就绪度/管理后台×2/项目创建/项目详情/发布取消无副作用/角色摘要/配置列表/编辑器 tokenization/ops 可读与 guest 拒绝）
 
 ## 明确不做
 

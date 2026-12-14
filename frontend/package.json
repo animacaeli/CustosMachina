@@ -48,6 +48,7 @@
     "reinstall": "pnpm run clean -- --del-lock && pnpm install",
     "test:benchmark": "vitest bench --run",
     "test:unit": "vitest run --dom",
+    "test:unit:ci": "vitest run --dom --exclude \"**/ui-kit/form-ui/__tests__/form-field-node-name.test.ts\" --testNamePattern=\"^(?!(?:useVbenForm integration respects blur and change validation triggers|useCustomFieldValue lets reset flow back into a form-driven component without validating)$)\"",
     "test:e2e": "turbo run test:e2e",
     "update:deps": "npx taze -r -w",
     "version": "pnpm exec changeset version && pnpm install --no-frozen-lockfile",

@@ -46,6 +46,9 @@ jobs:
       - name: 单元测试（含竞态检测）
         run: go test -race -count=1 -coverprofile=coverage.out ./...
 
+      - name: 恢复脚本回归（SQLite / OpenSSL）
+        run: python3 -B -m unittest discover -s ../deploy -p 'test_restore.py' -v
+
       - name: 漏洞检测（govulncheck）
         run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
 
@@ -88,8 +91,8 @@ jobs:
         run: pnpm check:type
 
       - name: 单元测试
-        # 排除 vben 上游模板 @core/ui-kit/form-ui 的 2 个已知失败用例（与本项目代码无关）
-        run: npx vitest run --dom --exclude '**/ui-kit/form-ui/**'
+        # 仅排除缺少 Element Plus 的套件和两条已复现的表单校验用例，见 docs/maintenance-progress.md。
+        run: pnpm run test:unit:ci
 
       - name: 构建主应用（web-antd）
         run: pnpm build:antd

@@ -248,14 +248,24 @@ test('超管可操作目录，退役目录清理和项目关注跨刷新保留',
     ).toBeVisible();
     await expect(save).toBeDisabled();
     await page.locator('.editor-host .monaco-editor .view-lines').click();
-    await page.keyboard.type('#');
+    await page.keyboard.press('ControlOrMeta+a');
+    await page.keyboard.type('DB_HOST=192.0.2.33');
     await expect(save).toBeEnabled();
+    const deploy = page.getByRole('button', { name: /^下\s*发$/ });
+    await expect(deploy).toBeDisabled();
 
     const format = (name: string) =>
       page.locator('.ant-radio-button-wrapper').filter({
         has: page.getByText(name, { exact: true }),
       });
     await format('JSON').click();
+    await expect(
+      page.locator('.editor-host .monaco-editor .view-lines'),
+    ).toContainText('192.0.2.33');
+    await expect(deploy).toBeDisabled();
+    await node('prod').click();
+    await page.getByRole('button', { name: '继续编辑' }).click();
+    await expect(save).toBeEnabled();
     const imported = 'DB_HOST=192.0.2.24\n\nAPP_PORT=8080\n';
     await page.locator('input[type="file"]').setInputFiles({
       name: 'imported.env',
@@ -297,4 +307,54 @@ test('超管可操作目录，退役目录清理和项目关注跨刷新保留',
   } finally {
     await api.dispose();
   }
+});
+
+test('配置下发确认与请求使用设置更新后的实际路径和内容版本', async ({
+  page,
+}) => {
+  const name = `deploy-${randomUUID().slice(0, 8)}`;
+  const { projectId } = await apiSetup(name);
+  // 设置和读取走真实 API。拦截最后一步，测试不接触 SSH 主机。
+  await page.route('**/api/config-files/*/deploy', (route) =>
+    route.fulfill({ json: { code: 0, data: { deployed: true } } }),
+  );
+  await page.goto('/configs/files');
+  await selectConfigProject(page, name);
+  const node = (text: string) =>
+    page
+      .locator('.ant-tree-node-content-wrapper')
+      .filter({ hasText: text })
+      .first();
+  await node('prod').click();
+  const leaf = node('prod-cfg.env');
+  const read = page.waitForResponse((res) =>
+    /\/api\/config-files\/\d+\/content$/.test(res.url()),
+  );
+  await leaf.click();
+  const contentResponse = await read;
+  const { data } = await contentResponse.json();
+  expect(data.revision).toBeTruthy();
+  const deploy = page.getByRole('button', { name: /^下\s*发$/ });
+  await expect(deploy).toBeEnabled();
+  await page.getByRole('button', { name: /^设\s*置$/ }).click();
+  await page
+    .getByPlaceholder('/etc/myapp/config.yaml 或 /opt/app/{env}/config.yaml')
+    .fill('/opt/next/{env}/app.env');
+  await page.locator('.ant-modal-footer .ant-btn-primary').click();
+  await expect(page.locator('.ant-modal:visible')).toHaveCount(0);
+  await leaf.click();
+  await deploy.click();
+  const notice = page.locator('.ant-modal-confirm-content');
+  await expect(notice).toContainText('/opt/next/prod/app.env');
+  await expect(notice).not.toContainText('/tmp/prod-prod-cfg.env');
+  const posted = page.waitForRequest('**/api/config-files/*/deploy');
+  await page.getByRole('button', { name: '确认下发' }).click();
+  const deployRequest = await posted;
+  expect(deployRequest.postDataJSON()).toMatchObject({
+    applyAction: 'none',
+    projectId,
+    relPath: 'prod/prod-cfg.env',
+    renderedPath: '/opt/next/prod/app.env',
+    revision: data.revision,
+  });
 });

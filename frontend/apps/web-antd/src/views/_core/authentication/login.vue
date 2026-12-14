@@ -41,9 +41,12 @@ async function afterLogin() {
 
 // --- 超管登录（账密） ---
 const showAdmin = ref(false);
+const setupChecked = ref(false);
+const triedQr = ref(false);
 
 // IM 未配置/不可达时自动降级到账密表单（全新部署首屏不该是一个报错）
 function onQrUnavailable() {
+  if (triedQr.value) message.warning('扫码登录暂不可用，请使用账号密码登录');
   showAdmin.value = true;
 }
 const adminLoading = ref(false);
@@ -80,17 +83,20 @@ onMounted(async () => {
     const resp = await requestClient.get<{ needed: boolean }>('/setup/status');
     if (resp.needed) {
       await router.replace({ path: '/auth/setup' });
+      return;
     }
   } catch {
     // 检测失败不阻塞登录
   }
+  setupChecked.value = true;
 });
 </script>
 
 <template>
   <div class="flex w-full max-w-[380px] flex-col items-center">
     <!-- 扫码视图（说明文案在 ImQrLogin 内按提供商显示） -->
-    <template v-if="!showAdmin">
+    <a-spin v-if="!setupChecked" />
+    <template v-else-if="!showAdmin">
       <h2 class="mb-6 text-2xl font-semibold">欢迎回来 👋🏻</h2>
       <ImQrLogin @success="onQrSuccess" @unavailable="onQrUnavailable" />
       <a-button class="mt-4" @click="showAdmin = true">超管登录</a-button>
@@ -127,7 +133,12 @@ onMounted(async () => {
         size="small"
         type="link"
         class="mt-3"
-        @click="showAdmin = false"
+        @click="
+          () => {
+            triedQr = true;
+            showAdmin = false;
+          }
+        "
       >
         ← 返回扫码登录
       </a-button>

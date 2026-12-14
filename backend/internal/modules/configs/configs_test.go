@@ -149,7 +149,11 @@ func TestLifecycleAndVersions(t *testing.T) {
 		t.Fatalf("应有 2 个版本, got %d", len(vs))
 	}
 	// 下发（v2 内容落盘；v0.14.2 起不落 deploy 快照版本）
-	if err := svc.Deploy(ctx, f.ID, "op-b"); err != nil {
+	_, current, err := svc.GetContent(ctx, f.ID, false, "op-b")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.Deploy(ctx, f.ID, "op-b", svc.deployment(current)); err != nil {
 		t.Fatal(err)
 	}
 	if got := exec.written[1]["/etc/app/config.yaml"]; got != "k: v2\n" {
@@ -249,7 +253,7 @@ func TestApplyActions(t *testing.T) {
 	// SIGHUP
 	f1, _ := svc.Create(ctx, SaveFileInput{Name: "a", ServerID: 1, Path: "/x/a.conf",
 		Format: FormatINI, Content: "k=1\n", ApplyAction: ApplySighup, ApplyTarget: "myapp"}, "op")
-	if err := svc.Deploy(ctx, f1.ID, "op"); err != nil {
+	if err := svc.Deploy(ctx, f1.ID, "op", svc.deployment(f1)); err != nil {
 		t.Fatal(err)
 	}
 	if len(exec.commands) != 1 || !strings.Contains(exec.commands[0], "pkill -HUP") {
@@ -258,7 +262,7 @@ func TestApplyActions(t *testing.T) {
 	// restart
 	f2, _ := svc.Create(ctx, SaveFileInput{Name: "b", ServerID: 1, Path: "/x/b.yaml",
 		Format: FormatYAML, Content: "k: 1\n", ApplyAction: ApplyRestart, ApplyTarget: "myapp"}, "op")
-	if err := svc.Deploy(ctx, f2.ID, "op"); err != nil {
+	if err := svc.Deploy(ctx, f2.ID, "op", svc.deployment(f2)); err != nil {
 		t.Fatal(err)
 	}
 	if len(exec.commands) != 2 || !strings.Contains(exec.commands[1], "docker restart 'myapp'") {
@@ -281,7 +285,7 @@ func TestDeployFailureKeepsAudit(t *testing.T) {
 	ctx := context.Background()
 	f, _ := svc.Create(ctx, SaveFileInput{Name: "e", ServerID: 1, Path: "/x/e",
 		Format: FormatYAML, Content: "k: 1\n", ApplyAction: ApplyNone}, "op")
-	if err := svc.Deploy(ctx, f.ID, "op"); err == nil {
+	if err := svc.Deploy(ctx, f.ID, "op", svc.deployment(f)); err == nil {
 		t.Fatal("写入失败应报错")
 	}
 	if len(exec.events) == 0 {
@@ -490,7 +494,7 @@ func TestDeployRendersEnvPlaceholder(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := svc.Deploy(t.Context(), f.ID, "t"); err != nil {
+	if err := svc.Deploy(t.Context(), f.ID, "t", svc.deployment(f)); err != nil {
 		t.Fatalf("下发失败: %v", err)
 	}
 	if got, ok := exec.written[20]["/opt/app/dev2/app.yaml"]; !ok || got != "v: 1" {
@@ -1128,5 +1132,36 @@ func TestDeleteByPrefix(t *testing.T) {
 	db.Model(&Version{}).Count(&vn)
 	if vn != 1 { // 只剩 prod 的初始版本
 		t.Fatalf("版本链未随删: %d", vn)
+	}
+}
+
+func TestDeploy_StaleConfirmation_RejectsBeforeWrite(t *testing.T) {
+	for _, column := range []string{"path", "server_id", "content", "project_id", "rel_path", "apply_action", "apply_target"} {
+		t.Run(column, func(t *testing.T) {
+			// Arrange
+			svc, db, exec := testSvc(t)
+			f, err := svc.Create(t.Context(), SaveFileInput{Name: "app", ServerID: 1, Path: "/etc/old.env",
+				Format: FormatEnv, Content: "PASSWORD=secret", ApplyAction: ApplyNone}, "operator")
+			if err != nil {
+				t.Fatal(err)
+			}
+			expected := svc.deployment(f)
+			var changed any = "changed"
+			if column == "server_id" || column == "project_id" {
+				changed = 2
+			}
+			if column == "content" {
+				changed = "PASSWORD=another"
+			}
+			if err := db.Model(&File{}).Where("id = ?", f.ID).Update(column, changed).Error; err != nil {
+				t.Fatal(err)
+			}
+			// Act
+			err = svc.Deploy(t.Context(), f.ID, "operator", expected)
+			// Assert
+			if !errors.Is(err, ErrDeployChanged) || len(exec.written) != 0 || len(exec.commands) != 0 {
+				t.Fatalf("stale deployment: err=%v, writes=%v", err, exec.written)
+			}
+		})
 	}
 }

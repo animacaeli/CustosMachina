@@ -149,7 +149,7 @@ test('环境同步弹窗：选项 = prod + 槽位，无 canary', async ({ page }
     .filter({ hasText: 'blinds.env' })
     .first()
     .click();
-  await page.getByRole('button', { name: /更多/ }).hover();
+  await page.getByRole('button', { name: /更多/ }).click();
   await page
     .locator('.ant-dropdown-menu-item')
     .filter({ hasText: '环境同步' })

@@ -6,6 +6,10 @@ package configs
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"regexp"
@@ -108,14 +112,15 @@ type Executor interface {
 
 // Service 配置中心（proj：槽位首段校验联动项目 TestSlotCount）。
 type Service struct {
-	db     *gorm.DB
-	exec   Executor
-	cipher *crypto.Cipher
-	proj   projects.Reader
+	db          *gorm.DB
+	exec        Executor
+	cipher      *crypto.Cipher
+	proj        projects.Reader
+	revisionKey []byte
 }
 
 func NewService(db *gorm.DB, exec Executor, cipher *crypto.Cipher, proj projects.Reader) *Service {
-	return &Service{db: db, exec: exec, cipher: cipher, proj: proj}
+	return &Service{db: db, exec: exec, cipher: cipher, proj: proj, revisionKey: []byte(rand.Text())}
 }
 
 // ---- CRUD ----
@@ -457,8 +462,8 @@ func (s *Service) List(ctx context.Context) ([]FileOut, error) {
 	}
 	out := make([]FileOut, len(fs))
 	for i, f := range fs {
-		f.Content = ""
 		out[i] = toOut(f)
+		out[i].Content = ""
 	}
 	return out, nil
 }
@@ -703,11 +708,40 @@ func (s *Service) Rollback(ctx context.Context, fileID, versionID uint, by strin
 
 // ---- 下发 ----
 
-// Deploy 下发当前内容到目标机：SFTP 写入（自带 .bak 备份）→ 可选生效动作 → 审计。
-func (s *Service) Deploy(ctx context.Context, id uint, by string) error {
+// 内容令牌随进程重启失效。对脱敏内容也能核对原文，避免暴露可离线比对的明文摘要。
+func (s *Service) revision(f *File) string {
+	mac := hmac.New(sha256.New, s.revisionKey)
+	fmt.Fprintf(mac, "%d\x00%s", f.ID, f.Content)
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
+type DeployInput struct {
+	Revision     string `json:"revision" binding:"required"`
+	ProjectID    uint   `json:"projectId"`
+	ServerID     uint   `json:"serverId" binding:"required"`
+	RelPath      string `json:"relPath"`
+	RenderedPath string `json:"renderedPath" binding:"required"`
+	ApplyAction  string `json:"applyAction"`
+	ApplyTarget  string `json:"applyTarget"`
+}
+
+func (s *Service) deployment(f *File) DeployInput {
+	return DeployInput{
+		Revision: s.revision(f), ProjectID: f.ProjectID, ServerID: f.ServerID, RelPath: f.RelPath,
+		RenderedPath: renderPath(f.Path, f.RelPath), ApplyAction: f.ApplyAction, ApplyTarget: f.ApplyTarget,
+	}
+}
+
+var ErrDeployChanged = errors.New("配置内容、下发位置或生效动作已变化，请刷新后重新确认")
+
+// Deploy 比对并使用同一次读取的文件快照，避免确认后重新解析到另一个目标或版本。
+func (s *Service) Deploy(ctx context.Context, id uint, by string, expected DeployInput) error {
 	var f File
 	if err := s.db.WithContext(ctx).First(&f, id).Error; err != nil {
 		return ErrNotFound
+	}
+	if s.deployment(&f) != expected {
+		return ErrDeployChanged
 	}
 	if f.Content == "" {
 		return fmt.Errorf("内容为空，先保存再下发")
@@ -715,7 +749,7 @@ func (s *Service) Deploy(ctx context.Context, id uint, by string) error {
 	if s.exec == nil {
 		return fmt.Errorf("SSH 执行器未注入")
 	}
-	dstPath := renderPath(f.Path, f.RelPath)
+	dstPath := expected.RenderedPath
 	if err := s.exec.SftpWrite(f.ServerID, dstPath, []byte(f.Content)); err != nil {
 		s.exec.RecordEvent(ctx, f.ServerID, "config_deploy", fmt.Sprintf("配置 %q 下发失败: %v", f.Name, err))
 		return fmt.Errorf("SFTP 写入失败: %w", err)

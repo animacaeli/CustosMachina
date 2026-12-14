@@ -57,6 +57,7 @@ async function load() {
   err.value = '';
   panelParams.value = null;
   try {
+    const config = { params: {}, silentError: true };
     const result = await requestClient.get<{
       panel?: {
         agentid?: string;
@@ -65,7 +66,7 @@ async function load() {
         state: string;
       };
       url?: string;
-    }>('/auth/qrlogin/url');
+    }>('/auth/qrlogin/url', config);
     if (result.panel) {
       panelParams.value = result.panel;
       isMock.value = false;

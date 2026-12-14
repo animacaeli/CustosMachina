@@ -19,14 +19,17 @@ const displayName = computed(() => userStore.userInfo?.realName ?? '');
 
 // 运维态势（独立审核第 2 批：登录后第一眼回答"现在是否健康、哪里需要处理"）
 const summary = ref<HomeSummary | null>(null);
-const summaryLoading = ref(false);
+const summaryLoading = ref(true);
+const summaryFailed = ref(false);
 
 async function loadSummary() {
   summaryLoading.value = true;
+  summaryFailed.value = false;
   try {
     summary.value = await getHomeSummaryApi();
   } catch {
-    // 拦截器已提示；态势区显示占位
+    summary.value = null;
+    summaryFailed.value = true;
   } finally {
     summaryLoading.value = false;
   }
@@ -254,69 +257,80 @@ onMounted(() => {
     <div class="mt-4">
       <a-card :loading="summaryLoading" title="运维态势">
         <template #extra>
-          <a-button size="small" @click="loadSummary">刷新</a-button>
+          <a-button size="small" :loading="summaryLoading" @click="loadSummary">
+            {{ summaryFailed ? '重试' : '刷新' }}
+          </a-button>
         </template>
-        <div class="grid grid-cols-2 gap-3 md:grid-cols-3 xl:grid-cols-5">
-          <router-link
-            v-for="card in statCards"
-            :key="card.label"
-            :to="card.link ?? '/home'"
-            class="block rounded border border-border p-3 transition-colors hover:border-primary"
-          >
-            <div class="text-muted-foreground text-xs">{{ card.label }}</div>
-            <div
-              class="mt-1 text-2xl font-semibold"
-              :class="card.danger ? 'text-red-500' : ''"
+        <a-alert
+          v-if="summaryFailed"
+          type="warning"
+          show-icon
+          message="运维态势暂不可用"
+          description="未能读取最新数据，请重试或检查访问权限。"
+        />
+        <template v-if="summary">
+          <div class="grid grid-cols-2 gap-3 md:grid-cols-3 xl:grid-cols-5">
+            <router-link
+              v-for="card in statCards"
+              :key="card.label"
+              :to="card.link ?? '/home'"
+              class="block rounded border border-border p-3 transition-colors hover:border-primary"
             >
-              {{ card.value() }}
-            </div>
-            <div class="text-muted-foreground mt-1 text-xs">
-              {{ card.hint }}
-            </div>
-          </router-link>
-        </div>
-        <div class="mt-4 grid grid-cols-1 gap-4 lg:grid-cols-2">
-          <div>
-            <div class="mb-2 text-sm font-medium">待处理告警</div>
-            <a-list
-              :data-source="summary?.alerts.items ?? []"
-              size="small"
-              :locale="{ emptyText: '无未处理告警' }"
-            >
-              <template #renderItem="{ item }">
-                <a-list-item>
-                  <a-tag :color="levelColor[item.level] ?? 'default'">
-                    {{ levelText[item.level] ?? item.level }}
-                  </a-tag>
-                  <span class="mr-2">{{ item.title }}</span>
-                  <span class="text-muted-foreground ml-auto text-xs">
-                    {{ new Date(item.createdAt).toLocaleString() }}
-                  </span>
-                </a-list-item>
-              </template>
-            </a-list>
+              <div class="text-muted-foreground text-xs">{{ card.label }}</div>
+              <div
+                class="mt-1 text-2xl font-semibold"
+                :class="card.danger ? 'text-red-500' : ''"
+              >
+                {{ card.value() }}
+              </div>
+              <div class="text-muted-foreground mt-1 text-xs">
+                {{ card.hint }}
+              </div>
+            </router-link>
           </div>
-          <div>
-            <div class="mb-2 text-sm font-medium">最近发布</div>
-            <a-list
-              :data-source="summary?.releases.recent ?? []"
-              size="small"
-              :locale="{ emptyText: '暂无发布记录' }"
-            >
-              <template #renderItem="{ item }">
-                <a-list-item>
-                  <a-badge
-                    :status="relStatusColor[item.status] ?? 'default'"
-                    :text="`${item.project ?? '—'} · ${item.envType} · ${item.tag}`"
-                  />
-                  <span class="text-muted-foreground ml-auto text-xs">
-                    {{ new Date(item.createdAt).toLocaleString() }}
-                  </span>
-                </a-list-item>
-              </template>
-            </a-list>
+          <div class="mt-4 grid grid-cols-1 gap-4 lg:grid-cols-2">
+            <div>
+              <div class="mb-2 text-sm font-medium">待处理告警</div>
+              <a-list
+                :data-source="summary?.alerts.items ?? []"
+                size="small"
+                :locale="{ emptyText: '无未处理告警' }"
+              >
+                <template #renderItem="{ item }">
+                  <a-list-item>
+                    <a-tag :color="levelColor[item.level] ?? 'default'">
+                      {{ levelText[item.level] ?? item.level }}
+                    </a-tag>
+                    <span class="mr-2">{{ item.title }}</span>
+                    <span class="text-muted-foreground ml-auto text-xs">
+                      {{ new Date(item.createdAt).toLocaleString() }}
+                    </span>
+                  </a-list-item>
+                </template>
+              </a-list>
+            </div>
+            <div>
+              <div class="mb-2 text-sm font-medium">最近发布</div>
+              <a-list
+                :data-source="summary?.releases.recent ?? []"
+                size="small"
+                :locale="{ emptyText: '暂无发布记录' }"
+              >
+                <template #renderItem="{ item }">
+                  <a-list-item>
+                    <a-badge
+                      :status="relStatusColor[item.status] ?? 'default'"
+                      :text="`${item.project ?? '—'} · ${item.envType} · ${item.tag}`"
+                    />
+                    <span class="text-muted-foreground ml-auto text-xs">
+                      {{ new Date(item.createdAt).toLocaleString() }}
+                    </span>
+                  </a-list-item>
+                </template>
+              </a-list>
+            </div>
           </div>
-        </div>
+        </template>
       </a-card>
     </div>
 

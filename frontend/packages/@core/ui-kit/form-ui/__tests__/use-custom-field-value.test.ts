@@ -186,7 +186,9 @@ describe('useCustomFieldValue', () => {
     await flushPromises();
 
     expect(await formApi.getValues()).toEqual({ tags: ['tag-0', 'tag-1'] });
-    expect(formApi.form.getFieldError('tags')).toBe('Too many tags');
+    await vi.waitFor(() => {
+      expect(formApi.form.getFieldError('tags')).toBe('Too many tags');
+    });
   });
 
   it('validates every in-place mutation when deep is enabled', async () => {
@@ -203,7 +205,9 @@ describe('useCustomFieldValue', () => {
     await flushPromises();
 
     expect(await formApi.getValues()).toEqual({ tags: ['tag-0', 'tag-1'] });
-    expect(formApi.form.getFieldError('tags')).toBe('Too many tags');
+    await vi.waitFor(() => {
+      expect(formApi.form.getFieldError('tags')).toBe('Too many tags');
+    });
   });
 
   it('exposes the field state to the custom component', async () => {

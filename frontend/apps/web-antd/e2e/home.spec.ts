@@ -66,3 +66,19 @@ test('guest 角色首页态势被拒 403（独立复核 R2：权限拒绝面—�
   // 若未来种子误放开 guest，本用例红
   expect(summary.status()).toBe(403);
 });
+
+test('汇总失败不显示正常零值，重试后恢复', async ({ page }) => {
+  await page.route(
+    '**/api/home/summary',
+    (route) =>
+      route.fulfill({ status: 503, json: { code: 503, message: '读取失败' } }),
+    { times: 1 },
+  );
+  await page.goto('/home');
+  await expect(page.getByText('运维态势暂不可用')).toBeVisible();
+  await expect(page.getByText('失败发布(7d)')).toHaveCount(0);
+  await expect(page.getByText('无未处理告警')).toHaveCount(0);
+  await page.getByRole('button', { name: /重\s*试/ }).click();
+  await expect(page.getByText('失败发布(7d)')).toBeVisible();
+  await expect(page.getByText('运维态势暂不可用')).toHaveCount(0);
+});

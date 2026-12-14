@@ -41,7 +41,7 @@ test-backend:
 	@cd $(BACKEND_DIR) && go test -race -count=1 ./...
 
 test-frontend:
-	@cd $(FRONTEND_DIR) && npx vitest run --dom --exclude '**/ui-kit/form-ui/**'
+	@cd $(FRONTEND_DIR) && pnpm run test:unit:ci
 
 lint: lint-backend lint-frontend
 

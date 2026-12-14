@@ -133,36 +133,59 @@ func (h *Handler) summary(c *gin.Context) {
 	out.Releases.Recent = []ReleaseItem{}
 
 	db := h.db.WithContext(c.Request.Context())
-	db.Table("alert_events").Where("status = ?", "open").Count(new(int64)) // 预热无副作用
 	var open, crit int64
-	db.Table("alert_events").Where("status = ?", "open").Count(&open)
-	db.Table("alert_events").Where("status = ? AND level = ?", "open", "critical").Count(&crit)
+	if err := db.Table("alert_events").Where("status = ?", "open").Count(&open).Error; err != nil {
+		httpx.FailServer(c, err)
+		return
+	}
+	if err := db.Table("alert_events").Where("status = ? AND level = ?", "open", "critical").Count(&crit).Error; err != nil {
+		httpx.FailServer(c, err)
+		return
+	}
 	out.Alerts.Open, out.Alerts.Critical = int(open), int(crit)
-	db.Table("alert_events").Select("id, level, title, created_at").
+	if err := db.Table("alert_events").Select("id, level, title, created_at").
 		Where("status = ?", "open").
 		Order("CASE level WHEN 'critical' THEN 0 WHEN 'warn' THEN 1 ELSE 2 END, id DESC").Limit(5).
-		Scan(&out.Alerts.Items)
+		Scan(&out.Alerts.Items).Error; err != nil {
+		httpx.FailServer(c, err)
+		return
+	}
 
 	var unreach int64
-	db.Table("server_events").
+	if err := db.Table("server_events").
 		Where("type = ? AND created_at > ?", "unreachable", d1h).
-		Distinct("server_id").Count(&unreach)
+		Distinct("server_id").Count(&unreach).Error; err != nil {
+		httpx.FailServer(c, err)
+		return
+	}
 	out.Servers.Unreachable1h = int(unreach)
 
 	var rf, jf int64
-	db.Table("releases").Where("status IN ? AND created_at > ?", []string{"failed", "timeout"}, d7).Count(&rf)
+	if err := db.Table("releases").Where("status IN ? AND created_at > ?", []string{"failed", "timeout"}, d7).Count(&rf).Error; err != nil {
+		httpx.FailServer(c, err)
+		return
+	}
 	out.Releases.Failed7d = int(rf)
-	db.Table("cron_runs").Where("status IN ? AND started_at > ?", []string{"failed", "timeout"}, d7).Count(&jf)
+	if err := db.Table("cron_runs").Where("status IN ? AND started_at > ?", []string{"failed", "timeout"}, d7).Count(&jf).Error; err != nil {
+		httpx.FailServer(c, err)
+		return
+	}
 	out.Jobs.Failed7d = int(jf)
 
 	var certs int64
-	db.Table("certs").
-		Where("status = ? AND expires_at IS NOT NULL AND expires_at < ?", "issued", d14).Count(&certs)
+	if err := db.Table("certs").
+		Where("status = ? AND expires_at IS NOT NULL AND expires_at < ?", "issued", d14).Count(&certs).Error; err != nil {
+		httpx.FailServer(c, err)
+		return
+	}
 	out.Certs.Expiring14d = int(certs)
 
-	db.Table("releases").Select("releases.id, projects.name AS project, releases.env_type, releases.tag, releases.status, releases.release_by, releases.created_at").
+	if err := db.Table("releases").Select("releases.id, projects.name AS project, releases.env_type, releases.tag, releases.status, releases.release_by, releases.created_at").
 		Joins("LEFT JOIN projects ON projects.id = releases.project_id").
-		Order("releases.id DESC").Limit(5).Scan(&out.Releases.Recent)
+		Order("releases.id DESC").Limit(5).Scan(&out.Releases.Recent).Error; err != nil {
+		httpx.FailServer(c, err)
+		return
+	}
 
 	httpx.OK(c, out)
 }

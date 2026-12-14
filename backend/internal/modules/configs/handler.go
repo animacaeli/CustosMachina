@@ -1,6 +1,7 @@
 package configs
 
 import (
+	"errors"
 	"net/http"
 	"strconv"
 	"strings"
@@ -174,6 +175,7 @@ func (h *Handler) getContent(c *gin.Context) {
 	}
 	httpx.OK(c, gin.H{
 		"content":   content,
+		"revision":  h.svc.revision(f),
 		"masked":    !reveal && hasSensitiveFields(f.Content),
 		"sensitive": hasSensitiveFields(f.Content),
 	})
@@ -208,7 +210,16 @@ func (h *Handler) deploy(c *gin.Context) {
 		httpx.Fail(c, http.StatusForbidden, 403, "配置下发需独立权限（config.deploy）")
 		return
 	}
-	if err := h.svc.Deploy(c.Request.Context(), id, actor(c)); err != nil {
+	var expected DeployInput
+	if err := c.ShouldBindJSON(&expected); err != nil {
+		httpx.FailBadRequest(c, "请先刷新配置文件，确认已保存的内容和下发目标")
+		return
+	}
+	if err := h.svc.Deploy(c.Request.Context(), id, actor(c), expected); err != nil {
+		if errors.Is(err, ErrDeployChanged) {
+			httpx.Fail(c, http.StatusConflict, http.StatusConflict, err.Error())
+			return
+		}
 		httpx.FailBadRequest(c, err.Error())
 		return
 	}

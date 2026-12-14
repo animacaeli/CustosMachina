@@ -77,6 +77,7 @@ export async function getConfigContentApi(id: number, reveal = false) {
   return requestClient.get<{
     content: string;
     masked: boolean;
+    revision: string;
     sensitive: boolean;
   }>(`/config-files/${id}/content`, { params: reveal ? { reveal: true } : {} });
 }
@@ -85,8 +86,18 @@ export async function saveConfigContentApi(id: number, content: string) {
   return requestClient.put(`/config-files/${id}/content`, { content });
 }
 
-export async function deployConfigApi(id: number) {
-  return requestClient.post(`/config-files/${id}/deploy`);
+export type DeployConfigInput = Pick<
+  ConfigFile,
+  | 'applyAction'
+  | 'applyTarget'
+  | 'projectId'
+  | 'relPath'
+  | 'renderedPath'
+  | 'serverId'
+> & { revision: string };
+
+export async function deployConfigApi(id: number, data: DeployConfigInput) {
+  return requestClient.post(`/config-files/${id}/deploy`, data);
 }
 
 export async function getConfigVersionsApi(id: number) {

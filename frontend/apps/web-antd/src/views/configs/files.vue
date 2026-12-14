@@ -1,6 +1,5 @@
 <script lang="ts" setup>
 import type { ConfigFile, ConfigVersion } from '#/api/configs';
-import type { ConfigFormat } from '#/utils/config-format';
 
 import {
   computed,
@@ -9,8 +8,10 @@ import {
   onMounted,
   reactive,
   ref,
+  shallowRef,
   watch,
 } from 'vue';
+import { onBeforeRouteLeave } from 'vue-router';
 
 import { useAccessStore } from '@vben/stores';
 
@@ -21,7 +22,6 @@ import {
   createConfigFileApi,
   deleteConfigDirApi,
   deleteConfigFileApi,
-  deployConfigApi,
   envSyncConfigApi,
   getConfigContentApi,
   getConfigFilesApi,
@@ -37,8 +37,11 @@ import { getServerListApi } from '#/api/resources/server';
 import AiAssist from '#/components/ai-assist.vue';
 import DiffEditor from '#/components/diff-editor.vue';
 import YamlEditor from '#/components/yaml-editor.vue';
-import { CONFIG_FORMATS, convertViewWithComments } from '#/utils/config-format';
+import { CONFIG_FORMATS } from '#/utils/config-format';
 import { extractErrMsg } from '#/utils/extract-err';
+
+import { useConfigDeploy } from './use-config-deploy';
+import { useConfigDraft } from './use-config-draft';
 
 defineOptions({ name: 'ConfigsFiles' });
 
@@ -114,7 +117,12 @@ function actionText(action: string, target: string) {
 const serverName = (id: number) =>
   servers.value.find((s) => s.id === id)?.name ?? `#${id}`;
 
+let listRequest = 0;
+const metadataReady = shallowRef(false);
+
 async function load() {
+  const request = ++listRequest;
+  metadataReady.value = false;
   loading.value = true;
   try {
     const [fs, ss, ps] = await Promise.all([
@@ -122,7 +130,23 @@ async function load() {
       getServerListApi(),
       getProjectsApi(),
     ]);
+    if (request !== listRequest) return;
     allFiles.value = fs;
+    metadataReady.value = true;
+    // 仅替换元数据，设置保存或刷新列表时保留编辑中的草稿。
+    const file = selected.value;
+    if (file) {
+      const latest = fs.find(
+        (item) =>
+          item.id === file.id && item.projectId === currentProject.value,
+      );
+      if (latest) {
+        selected.value = latest;
+        currentDir.value = latest.relPath.split('/').filter(Boolean);
+      } else if (!dirty.value) {
+        selected.value = null;
+      }
+    }
     servers.value = ss;
     projects.value = ps;
     const first = ps.at(0);
@@ -130,7 +154,7 @@ async function load() {
       currentProject.value = first.id;
     }
   } finally {
-    loading.value = false;
+    if (request === listRequest) loading.value = false;
   }
 }
 
@@ -244,8 +268,10 @@ const treeData = computed<TreeNode[]>(() => {
 const expandedKeys = ref<string[]>([]);
 const selected = ref<ConfigFile | null>(null);
 
-function onSelectFile(_keys: number[] | string[], info: any) {
+async function onSelectFile(_keys: number[] | string[], info: any) {
   const f = info?.node?.file as ConfigFile | undefined;
+  if (f && f.id === selected.value?.id && contentReady.value) return;
+  if (!(await confirmDiscard())) return;
   if (f) {
     // 文件：地址栏实时到全路径（末段文件名不可再点）
     if (f.relPath) currentDir.value = f.relPath.split('/').filter(Boolean);
@@ -305,69 +331,87 @@ function crumbTo(i: number) {
 }
 
 // ---- 内容编辑 ----
-const content = ref('');
-// 导入内容使用文件原格式，供切换视图时重新渲染草稿。
-const importedContent = ref<null | string>(null);
+const {
+  content,
+  dirty,
+  editorText,
+  importDraft,
+  resetDraft,
+  sourceText,
+  switchView,
+  viewConvertError,
+  viewFormat,
+} = useConfigDraft();
 const contentMasked = ref(false);
 const contentLoading = ref(false);
+const contentReady = ref(false);
+const contentRevision = shallowRef('');
 const revealLoading = ref(false);
-// 格式视图：viewFormat ≠ 原格式 = 转换渲染（保存时转回原格式）
-const viewFormat = ref<ConfigFormat>('yaml');
-const viewConvertError = ref('');
-const editorText = ref('');
-const editorBaseline = ref('');
-const projectedImport = computed(() => {
-  const format = selected.value?.format;
-  const draft = importedContent.value;
-  return format && draft !== null
-    ? convertViewWithComments(format, viewFormat.value, draft)
-    : null;
-});
-const unchangedImport = computed(() =>
-  editorText.value === projectedImport.value ? importedContent.value : null,
-);
+const savingContent = ref(false);
 const canSaveContent = computed(
   () =>
     canEditConfig.value &&
-    !contentLoading.value &&
+    contentReady.value &&
     !revealLoading.value &&
     !contentMasked.value &&
-    !viewConvertError.value &&
     !savingContent.value &&
-    (unchangedImport.value === null
-      ? editorText.value !== editorBaseline.value
-      : unchangedImport.value !== content.value),
+    dirty.value,
 );
-
 const editorLang = computed(() => FORMAT_LANG[viewFormat.value] ?? 'yaml');
 const isConvertedView = computed(
   () => !!selected.value && viewFormat.value !== selected.value.format,
 );
+watch(
+  editorText,
+  () => {
+    viewConvertError.value = '';
+  },
+  { flush: 'sync' },
+);
 
-function refreshEditorText() {
-  viewConvertError.value = '';
-  const format = selected.value?.format;
-  if (!format) {
-    editorText.value = '';
-    editorBaseline.value = '';
-    return;
-  }
-
-  const baseline = convertViewWithComments(
-    format,
-    viewFormat.value,
-    content.value,
-  );
-  const imported = importedContent.value;
-  const converted = imported === null ? baseline : projectedImport.value;
-  editorBaseline.value = baseline ?? content.value;
-  editorText.value = converted ?? imported ?? content.value;
-  if (converted === null) {
-    viewConvertError.value = `内容按 ${format.toUpperCase()} 解析失败，暂以原文展示`;
+function confirmDiscard() {
+  if (!selected.value || !dirty.value) return true;
+  return new Promise<boolean>((resolve) => {
+    Modal.confirm({
+      title: `放弃「${selected.value?.name}」的未保存修改？`,
+      content: '放弃后将无法恢复本次编辑。',
+      okText: '放弃修改',
+      cancelText: '继续编辑',
+      okButtonProps: { danger: true },
+      onOk: () => {
+        resolve(true);
+      },
+      onCancel: () => {
+        resolve(false);
+      },
+    });
+  });
+}
+async function changeProject(id: number) {
+  if (id !== currentProject.value && (await confirmDiscard()))
+    currentProject.value = id;
+}
+onBeforeRouteLeave(async () => {
+  if (!(await confirmDiscard())) return false;
+  // 页面可能由 KeepAlive 缓存，确认丢弃后不再保留草稿。
+  if (dirty.value && selected.value)
+    resetDraft(content.value, selected.value.format);
+  return true;
+});
+function beforeUnload(event: BeforeUnloadEvent) {
+  if (selected.value && dirty.value) {
+    event.preventDefault();
+    event.returnValue = true;
   }
 }
-
-watch([content, viewFormat, selected], refreshEditorText);
+onMounted(() => window.addEventListener('beforeunload', beforeUnload));
+onBeforeUnmount(() => window.removeEventListener('beforeunload', beforeUnload));
+watch(selected, (file) => {
+  if (file) return;
+  contentRequest++;
+  contentReady.value = false;
+  resetDraft('', 'yaml');
+});
 
 // Monaco 兜底重排版：编辑器创建于 v-show 隐藏容器时，automaticLayout 的
 // ResizeObserver 偶发不随显示触发（实测 5x5 空白）——显示后广播一次 resize
@@ -383,11 +427,8 @@ let contentRequest = 0;
 async function openContent(f: ConfigFile) {
   const request = ++contentRequest;
   selected.value = f;
-  viewFormat.value = f.format;
-  content.value = '';
-  importedContent.value = null;
-  editorText.value = '';
-  editorBaseline.value = '';
+  contentReady.value = false;
+  resetDraft('', f.format);
   contentMasked.value = true;
   contentLoading.value = true;
   closeDiff();
@@ -396,7 +437,9 @@ async function openContent(f: ConfigFile) {
   try {
     const r = await getConfigContentApi(f.id);
     if (request !== contentRequest || selected.value?.id !== f.id) return;
-    content.value = r.content;
+    resetDraft(r.content, f.format);
+    contentRevision.value = r.revision;
+    contentReady.value = true;
     contentMasked.value = r.masked;
   } catch {
     // The request interceptor reports the error.
@@ -413,7 +456,9 @@ async function reveal() {
   try {
     const r = await getConfigContentApi(id, true);
     if (request !== contentRequest || selected.value?.id !== id) return;
-    content.value = r.content;
+    resetDraft(r.content, selected.value.format);
+    contentRevision.value = r.revision;
+    contentReady.value = true;
     contentMasked.value = false;
     message.info('已显示明文（本次查看已落审计）');
   } catch {
@@ -424,30 +469,17 @@ async function reveal() {
   }
 }
 
-const savingContent = ref(false);
 async function saveContent() {
   if (!selected.value || !canSaveContent.value) return;
   const file = selected.value;
   const request = contentRequest;
-  const fmt = file.format;
-  const imported = unchangedImport.value;
-  let toSave = imported ?? editorText.value;
-  if (imported === null && viewFormat.value !== fmt) {
-    const back = convertViewWithComments(
-      viewFormat.value,
-      fmt,
-      editorText.value,
-    );
-    if (back === null) {
-      message.error(
-        `${viewFormat.value.toUpperCase()} 视图内容转换回 ${fmt.toUpperCase()} 失败（语法错误？）`,
-      );
-      return;
-    }
-    toSave = back;
+  const toSave = sourceText();
+  if (toSave === null) {
+    viewConvertError.value = '无法转换回文件原格式，草稿已保留，请检查语法。';
+    return;
   }
   if (toSave === content.value) {
-    editorBaseline.value = editorText.value;
+    resetDraft(toSave, file.format);
     return;
   }
   savingContent.value = true;
@@ -455,27 +487,39 @@ async function saveContent() {
     await saveConfigContentApi(file.id, toSave);
     message.success('内容已保存');
     if (request === contentRequest && selected.value?.id === file.id) {
-      await openContent(file);
+      await openContent(selected.value);
     }
   } finally {
     savingContent.value = false;
   }
 }
 
-const deploying = ref(0);
-async function deploy() {
-  if (!selected.value) return;
-  deploying.value = selected.value.id;
-  try {
-    await deployConfigApi(selected.value.id);
-    message.success('已下发（旧文件已备份 .bak.时间戳）');
-    await loadVersions(selected.value.id);
-  } catch (error: any) {
-    message.error(extractErrMsg(error, '下发失败'));
-  } finally {
-    deploying.value = 0;
+const { canDeploy, confirmDeploy, deploying } = useConfigDeploy(() => {
+  const file = selected.value;
+  if (
+    !file ||
+    !metadataReady.value ||
+    !allFiles.value.some(
+      (item) => item.id === file.id && item.projectId === currentProject.value,
+    ) ||
+    !useAccessStore().accessCodes.includes('config.deploy') ||
+    !contentReady.value ||
+    !content.value ||
+    dirty.value ||
+    saving.value ||
+    savingContent.value ||
+    envSyncing.value ||
+    revealLoading.value
+  ) {
+    return null;
   }
-}
+  return {
+    action: actionText(file.applyAction, file.applyTarget),
+    file,
+    project: currentProjectName.value,
+    revision: contentRevision.value,
+  };
+}, loadVersions);
 
 // ---- 目录右键：新建文件 / 新建文件夹（Windows 风格） ----
 const ctxMenu = reactive({
@@ -715,8 +759,7 @@ async function onImportFile(ev: Event) {
     savingContent.value
   )
     return;
-  importedContent.value = text;
-  refreshEditorText();
+  importDraft(text);
   message.success(`已导入 ${file.name} 到编辑器（点「仅保存」生成新版本）`);
 }
 
@@ -753,6 +796,14 @@ async function doEnvSync() {
     for (const w of r.warnings ?? []) message.warning(w, 8);
     envSyncOpen.value = false;
     await load();
+    const file = selected.value;
+    if (
+      file &&
+      !dirty.value &&
+      file.relPath.split('/')[0] === envSyncForm.targetEnv
+    ) {
+      await openContent(file);
+    }
   } catch (error: any) {
     message.error(extractErrMsg(error, '同步失败'));
   } finally {
@@ -853,7 +904,7 @@ function closeDiff() {
 }
 
 async function doRollback(v: ConfigVersion) {
-  if (!selected.value) return;
+  if (!selected.value || !(await confirmDiscard())) return;
   await rollbackConfigApi(selected.value.id, v.id);
   message.success(`已回滚到 ${v.hash}（内容未下发，请手动下发）`);
   await openContent(selected.value);
@@ -949,6 +1000,7 @@ async function save() {
 
 async function remove(f: ConfigFile) {
   if (!canDeletePath(f.relPath)) return;
+  if (selected.value?.id === f.id && !(await confirmDiscard())) return;
   await deleteConfigFileApi(f.id);
   if (selected.value?.id === f.id) selected.value = null;
   message.success('已删除');
@@ -1008,7 +1060,8 @@ async function toggleMergedReveal() {
     <!-- 顶部：项目选择 + 地址栏（面包屑 + 一键跳转） -->
     <div class="flex items-center gap-2">
       <a-select
-        v-model:value="currentProject"
+        :value="currentProject"
+        @change="changeProject"
         :options="projects.map((p) => ({ label: p.name, value: p.id }))"
         placeholder="选择项目"
         show-search
@@ -1042,6 +1095,18 @@ async function toggleMergedReveal() {
         @contextmenu.prevent="onRootRightClick"
       >
         <a-spin :spinning="loading">
+          <a-button
+            v-if="canEditConfig && currentProject"
+            class="mb-2"
+            block
+            @click="
+              openCreateIn(
+                (selected ? currentDir.slice(0, -1) : currentDir).join('/'),
+              )
+            "
+          >
+            新建配置
+          </a-button>
           <a-tree
             v-model:expanded-keys="expandedKeys"
             :field-names="{ title: 'title', key: 'key', children: 'children' }"
@@ -1083,7 +1148,9 @@ async function toggleMergedReveal() {
               </span>
               <!-- 语言按钮组（GitHub 风格，切换编辑器高亮） -->
               <a-radio-group
-                v-model:value="viewFormat"
+                :value="viewFormat"
+                :disabled="contentLoading || revealLoading || savingContent"
+                @change="switchView($event.target.value)"
                 class="ml-auto"
                 size="small"
                 button-style="solid"
@@ -1117,10 +1184,11 @@ async function toggleMergedReveal() {
                 </template>
               </AiAssist>
               <a-button
+                :disabled="!canDeploy"
                 :loading="deploying === selected.id"
                 size="small"
                 type="primary"
-                @click="deploy"
+                @click="confirmDeploy"
               >
                 下发
               </a-button>
@@ -1132,6 +1200,7 @@ async function toggleMergedReveal() {
               >
                 仅保存
               </a-button>
+              <a-tag v-if="dirty" color="orange">未保存，请先保存再下发</a-tag>
               <a-button
                 v-if="contentMasked && !contentLoading"
                 :loading="revealLoading"
@@ -1140,8 +1209,8 @@ async function toggleMergedReveal() {
               >
                 查看明文（审计）
               </a-button>
-              <a-dropdown>
-                <a-button size="small">
+              <a-dropdown :trigger="['click']">
+                <a-button :disabled="contentLoading" size="small">
                   更多
                   <DownOutlined class="ml-1 text-xs" />
                 </a-button>
