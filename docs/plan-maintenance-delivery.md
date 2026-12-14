@@ -1,6 +1,6 @@
 # CustosMachina 维护期交付与生态接入计划
 
-> 2026-11-16 · 审核修订稿 · 基线为 v0.15.0（`7fb22ed`）。已交付能力以 [当前状态](status.md) 为准。
+> 初稿基线为 v0.15.0（`7fb22ed`）。2026-12-14 更新。P0 按原计划分项验收，蓝绿和灰度共用同一套保护，随 v0.16.0 一起交付。详见[当前状态](status.md)和[实施记录](maintenance-progress.md)。
 
 CustosMachina 面向使用自建 Git、CI 和部署环境的中小团队。先验证现有 Compose 发布和 SQLite 自备份的可靠性，再用一个真实项目打通构建详情到安装包下载。后续按实际接入障碍补足 Git 与 CI 组合、镜像追溯和外部告警接入。
 
@@ -16,7 +16,7 @@ CustosMachina 面向使用自建 Git、CI 和部署环境的中小团队。先�
 
 ## P0 发布与备份可靠性
 
-按 [维护期可靠性专项](plan-maintenance-reliability.md) 的任务和验收矩阵实施。开工时在当前代码上复现并发选色、切流异常、SQLite 活库复制等七项问题。正式蓝绿先交付，灰度切流复用其项目锁和待核对机制后独立发补丁。[蓝绿候选选择](../backend/internal/modules/release/bluegreen.go#L141) · [灰度清理与切流](../backend/internal/modules/release/service.go#L327) · [SQLite 自备份](../backend/internal/modules/backup/runner.go#L109) · [手动触发](../backend/internal/modules/backup/service.go#L349)
+按 [维护期可靠性专项](plan-maintenance-reliability.md) 的任务和验收矩阵实施。开工时在当前代码上复现并发选色、切流异常、SQLite 活库复制等七项问题。正式蓝绿先验收，灰度切流复用其项目锁和待核对机制后单独验收。[蓝绿候选选择](../backend/internal/modules/release/bluegreen.go#L141) · [灰度清理与切流](../backend/internal/modules/release/service.go#L327) · [SQLite 自备份](../backend/internal/modules/backup/runner.go#L109) · [手动触发](../backend/internal/modules/backup/service.go#L349)
 
 - **正式蓝绿。** 持有项目锁后读取活跃状态、选择候选颜色并记录。验收同项目连续受理的两个请求，确认后一个任务使用前一个任务切流后的状态。健康检查通过并确认切流后保存完整活跃状态。远端 reload 前用现有数据库记录待核对阶段。确认未切流时保留旧入口，确认已切流但落库失败时保留正在接流量的新服务。结果未知时保留两侧服务，同项目的排队发布、重试、转正和灰度配置写入均须等入口核对完成，重启后遵守相同规则。
 - **灰度发布。** 在同一项目锁下部署候选、确认路由切换、提交活跃状态，再清理旧灰度域。验收旧灰度仍有流量时，配置渲染或 nginx reload 失败仍能保留旧域，发布记录反映实际结果。遇到结果未知，按同样的待核对流程处理。在隔离 Compose/nginx 环境验证实际入口和灰度流量去向。

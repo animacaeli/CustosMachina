@@ -8,7 +8,7 @@
 
 - **主机与终端**：agentless SSH 纳管（不装 Agent）；Web 终端堡垒机，按主机细粒度授权、会话审计回放（asciinema）
 - **项目与环境**：多项目隔离，test / canary / prod 环境强语义
-- **部署与发布** 支持通过 SSH 在 Compose 主机上执行蓝绿、灰度和历史标签重发。使用当前工作区版本前请先配置[业务入口探测](docs/deploy-conventions.md#3-业务入口探测)。k3s 载体处于实验阶段，使用原生 rollout 和 Ingress 灰度权重。
+- **部署与发布** 支持通过 SSH 在 Compose 主机上执行蓝绿、灰度和历史标签重发。升级到 v0.16.0 前请先准备[业务入口探测](docs/deploy-conventions.md#3-业务入口探测)。k3s 载体处于实验阶段，使用原生 rollout 和 Ingress 灰度权重。
 - **CI 集成**：gitea Actions 与 Jenkins 双适配（gitea / gitee webhook 驱动），构建与发布记录串联
 - **配置管理**：文件管理器 UI（目录树 / 版本历史 / diff / 环境同步 / 导入导出，Monaco 多语言编辑）；与 AgileConfig 共存一套 UI（env / ini 下发自动同步）；应用侧配置拉取 API（应用级 token + ETag 短缓存）
 - **任务调度**：标准 5 段 cron（未来 5 次预览）、手动触发、执行日志下载
@@ -20,6 +20,8 @@
 
 ## 部署
 
+**从旧版升级前**，请先保留一致的数据库、数据目录和主密钥副本，核对 Compose 业务探测、备份目录及配置下发客户端。详见[升级与回退说明](docs/maintenance-progress.md#本批升级注意事项)。
+
 ### 方式一：docker-compose 拉取公共镜像（推荐）
 
 ```bash
@@ -28,7 +30,7 @@ cp -n .env.example .env   # 在 .env 配置 JWT，保存凭据或启用自备份
 docker compose pull && docker compose up -d
 ```
 
-镜像发布在 [ghcr.io](https://github.com/animacaeli/CustosMachina/pkgs/container/custosmachina)（`custosmachina-backend` / `custosmachina-frontend` / `custosmachina` 单镜像），随版本 tag 发布，当前仅 **linux/amd64**。锁版本可将 compose 中 `:latest` 改为具体 tag（如 `:v0.15.0`）。
+镜像发布在 [ghcr.io](https://github.com/animacaeli/CustosMachina/pkgs/container/custosmachina)（`custosmachina-backend` / `custosmachina-frontend` / `custosmachina` 单镜像），随版本 tag 发布，当前仅 **linux/amd64**。锁版本可将 compose 中 `:latest` 改为具体 tag（如 `:v0.16.0`）。
 
 ### 方式二：单镜像（nginx 基座，前后端同容器，最小部署）
 
@@ -47,7 +49,7 @@ if [ ! -e "$secrets" ]; then
 fi
 docker run -d -p 80:80 --name custos \
   -v custos-data:/data --env-file "$secrets" \
-  ghcr.io/animacaeli/custosmachina:v0.15.0
+  ghcr.io/animacaeli/custosmachina:v0.16.0
 ```
 
 环境变量与 compose 方式一致，完整清单见 `deploy/.env.example`。
@@ -143,4 +145,4 @@ custos-machina/
 
 ## 状态
 
-当前发布基线为 **v0.15.0**。已发布能力见[当前状态](docs/status.md)，未发布的改动和验证范围见[维护期实施记录](docs/maintenance-progress.md)。
+当前版本和已发布能力见[当前状态](docs/status.md)，升级步骤与验证范围见[维护期实施记录](docs/maintenance-progress.md)。

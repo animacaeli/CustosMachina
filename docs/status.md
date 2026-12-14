@@ -1,9 +1,9 @@
 # 当前状态（唯一真相源）
 
-> 本页只列已发布能力。P1 至 P8 阶段计划保留为历史记录。维护期按[可靠性专项](plan-maintenance-reliability.md)及[交付计划](plan-maintenance-delivery.md)推进，未发布结果见[实施记录](maintenance-progress.md)。
-> 更新时机：每次发版后同步本文件。
+> 本页只列已发布能力。P1 至 P8 阶段计划保留为历史记录。维护期按[可靠性专项](plan-maintenance-reliability.md)及[交付计划](plan-maintenance-delivery.md)推进，验证范围见[实施记录](maintenance-progress.md)。
+> 发版准备时同步本文件，版本须与即将推送的标签一致。
 
-- **版本**：v0.15.0（2026-11-13）
+- **版本**　v0.16.0（2026-12-14）
 - **阶段**：P1~P8 全量交付，功能冻结，转维护期（安全加固 + 体验 + 工程债）
 - **部署形态**：单镜像（nginx 前端 + 内置后端，compose/k3s 双轨部署载体）
 
@@ -19,7 +19,7 @@ k3s 载体全链路（真机 spike 通过，生产双轨并行中）、AI functi
 
 - 单实例假设（调度 / 限速 / 互斥均为进程内），多实例需重构
 - 凭据加密为字段级 AAD 绑定：行级互换仍可解、仅对新密文生效、新密文旧二进制解不开（回滚约束，见 SECURITY.md）
-- 供应链例外 2 项（braces / node-forge，修复版上游未发布，仅 dev/lint 链不进产物）——见 `frontend/scripts/pnpm-audit-allowlist.json`，到期日 2027-01-07
+- 本次前端生产依赖审计命中 1 项已登记的 Vite 例外，2027-02-09 到期。全部登记项和处理依据见[审计例外清单](../frontend/scripts/pnpm-audit-allowlist.json)。
 - 历史前端测试口径（仅对应 v0.12.15 补丁批）：vitest 67 文件/457 条（含 vben 上游单测）；E2E 5 spec/12 条主链路（登录/态势/就绪度/管理后台×2/项目创建/项目详情/发布取消无副作用/角色摘要/配置列表/编辑器 tokenization/ops 可读与 guest 拒绝）
 
 ## 明确不做
@@ -46,6 +46,8 @@ k3s 载体全链路（真机 spike 通过，生产双轨并行中）、AI functi
 15. **v0.14.3 配置页修复批（用户实测反馈）**：✅ 完成（2026-11-11）——① **JSON 视图高亮回归**：v0.14.2 误用 `jsonc` 语言 id（Monaco 精简入口下无任何模块注册=纯文本），回退 `json`——其 tokenization 原生覆盖 `//` 行注释着色（comment.line.json）+ `allowComments` 诊断容忍，高亮与 JSONC 语义双全（实测注释行拿到注释色 token）；② 注释感知转换**首键前注释双份重复**（行扫描 head 兜底与 AST commentBefore 双收集）——规则定死「首个键上方的注释归文档头」+恰好一次防回归断言；③ Monaco 隐藏容器创建后 ResizeObserver 偶发不重排版——selected 变化后 nextTick 广播 resize 兜底（v-if+key 重建方案致行层不渲染，弃用）；④ Go 工具链 1.26.10→1.26.11（GO-2026-6859 net/http 标准库漏洞，CI govulncheck 命中；代码无改动）。裁决：E2E 16/16（真实 Chromium 含编辑器 tokenization 断言）/vitest 全绿/lint/tsc 全绿
 
 16. **v0.15.0 配置管理与项目通知**：活跃测试槽位及其子项受删除保护，缩减后保留的目录可确认清理，扩容补齐槽位目录。配置内容未变更时停用保存按钮，导入草稿保留原文。正式、灰度、测试和项目总览列表显示项目备注，关注项目优先排列。项目事件按可见范围投递给关注者、项目创建者和管理员，顶栏收件箱保留已读状态。迁移 `0014`–`0017` 补充槽位目录、站内通知、任务项目关联和 O2 规则身份数据。
+
+17. **v0.16.0 发布与恢复可靠性**　Compose 切流核对业务入口，待核对状态跨重启保留。灰度草稿与生效快照隔离。SQLite 自备份使用一致性快照。配置下发同时核对目标和内容版本。迁移 `0018`、`0019` 及客户端变更见[升级与回退说明](maintenance-progress.md#本批升级注意事项)。
 
 ## 兼容矩阵
 
